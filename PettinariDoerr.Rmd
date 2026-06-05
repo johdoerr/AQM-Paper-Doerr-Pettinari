@@ -1,0 +1,3035 @@
+---
+title: 'AQM Paper '
+author: "Andrea Pettinari and Johannes Dörr"
+date: "2026-05-25"
+output:
+  pdf_document: default
+  html_document: default
+editor_options:
+  markdown:
+    wrap: 72
+---
+
+# Setup
+
+## Packages
+
+```{r, message=FALSE, warning=FALSE}
+# Define all packages needed for the analysis
+p_needed <- c(
+  "tidyverse", "fixest", "ordinal", "ggridges", "ggrepel", 
+  "knitr", "sandwich", "modelsummary", "kableExtra", "MASS", 
+  "patchwork", "brant", "mclogit", "mlogit", "dfidx"
+)
+
+# Check which packages are not yet installed
+packages <- rownames(installed.packages())
+p_to_install <- p_needed[!(p_needed %in% packages)]
+
+# Install missing packages if necessary
+if (length(p_to_install) > 0) {
+  install.packages(p_to_install)
+}
+
+# Load all packages smoothly
+sapply(p_needed, require, character.only = TRUE)
+```
+
+## Loading the data
+
+We use CSES module 5.
+
+```{r}
+load("cses5.rdata")
+df <- cses5 # put in our dataframe
+```
+
+# Preparing the data
+
+## Case selection, coverage
+
+We restrict our sample to the 37 country-elections included in
+Stefanelli & Castanho Silva (2026), who selected established democracies
+from CSES Module 5 with functioning party competition and a complete
+populist attitudes battery. This gives us cross-national coverage across
+Western Europe, post-communist Europe, Latin America, the Anglophone
+world, and parts of Asia and the Balkans. In short, our selection
+criterion aims to maximize coverage because we are testing a
+psychological mechanism, while at the same time maintaining countries in
+which citizens are free to become (not become) partisans.
+
+```{r}
+# Define the 37 election studies (31 countries) from Stefanelli & Castanho Silva (2025)
+stefanelli_countries <- c(
+  "ALB_2017", # Albania, 2017
+  "AUT_2017", # Austria, 2017
+  "BELF2019", # Belgium (Flanders), 2019
+  "BELW2019", # Belgium (Wallonia), 2019
+  "BRA_2018", # Brazil, 2018
+  "CAN_2019", # Canada, 2019
+  "CHE_2019", # Switzerland, 2019
+  "CZE_2017", # Czech Republic, 2017
+  "CZE_2021", # Czech Republic, 2021 
+  "DEU_2017", # Germany, 2017
+  "DEU_2021", # Germany, 2021 
+  "DNK_2019", # Denmark, 2019
+  "FIN_2019", # Finland, 2019
+  "FRA_2017", # France, 2017 
+  "GBR_2017", # United Kingdom, 2017
+  "GRC_2019", # Greece, 2019 
+  "HUN_2018", # Hungary, 2018
+  "IND_2019", # India, 2019
+  "ISL_2016", # Iceland, 2016
+  "ISL_2017", # Iceland, 2017
+  "ITA_2018", # Italy, 2018
+  "LTU_2020", # Lithuania, 2020
+  "LVA_2018", # Latvia, 2018
+  "MEX_2018", # Mexico, 2018
+  "MNE_2016", # Montenegro, 2016
+  "NLD_2017", # Netherlands, 2017
+  "NLD_2021", # Netherlands, 2021 
+  "NOR_2017", # Norway, 2017
+  "NZL_2017", # New Zealand, 2017
+  "NZL_2020", # New Zealand, 2020
+  "POL_2019", # Poland, 2019 
+  "PRT_2019", # Portugal, 2019
+  "ROU_2016", # Romania, 2016 
+  "SLV_2019", # El Salvador, 2019 
+  "SVK_2020", # Slovakia, 2020
+  "USA_2016", # United States, 2016
+  "USA_2020"  # United States, 2020
+)
+
+# keep only selected country elections
+df <- df[df$E1004 %in% stefanelli_countries, ]
+
+# We create a dedicated 'study_id' variable for clustering and analysis.
+df$study_id <- as.character(df$E1004)
+
+# Summary
+cat(sprintf("Our Sample: %d respondents in %d country-elections\n",
+            nrow(df), length(unique(df$study_id))))
+```
+
+## Helper functions
+
+Throughout the cleaning process, we use the following functions
+repeatedly.
+
+```{r}
+# cl() for valid range of variables
+cl <- function(x, max_valid) {
+  x <- as.numeric(x)
+  x[x > max_valid] <- NA
+  x
+}
+
+# rev5() reverses a 1-5 scale so that higher values indicate more 
+rev5 <- function(x) 6 - x
+
+# rev4() does the same for 1-4 scales, 
+rev4 <- function(x) 5 - x
+```
+
+# Data cleaning
+
+## Dependent Variable: Partisan Attachment
+
+Our dependent variable is partisan attachment, operationalized as the
+degree of closeness a respondent feels toward any political party. We
+use the CSES E3024 battery, which follows a skip-pattern design across
+three questions:
+
+- **E3024_1 (Q22a):** "Do you usually think of yourself as close to any
+  particular party?" 0=No, 1=Yes. Respondents who answer Yes skip
+  directly to Q22c (which party) and Q22d (degree of closeness).
+
+- **E3024_2 (Q22b):** "Do you feel yourself a little closer to one of
+  the political parties than to the others?" 0=No, 1=Yes. Asked only to
+  respondents who said No at Q22a. These are "leaners" — they do not
+  spontaneously identify with a party but acknowledge some directional
+  preference when pressed.
+
+- **E3024_4 (Q22d):** "How close do you feel to this party?" 1=Very
+  close, 2=Somewhat close, 3=Not very close. Asked to anyone who named a
+  party, whether via Q22a or Q22b.
+
+We construct **CloseLevel**, an ordered variable running from 0 (no
+attachment) to 3 (very close):
+
+- **0 = Unattached:** Q22a=No AND (Q22b=No or Q22b not asked) AND no
+  degree recorded
+
+- **1 = Not very close:** Q22d=3 (reversed)
+
+- **2 = Somewhat close:** Q22d=2 (reversed)
+
+- **3 = Very close:** Q22d=1 (reversed)
+
+  Reluctant leaners (Q22a=No, Q22b=Yes) receive their Q22d score,
+  following the NES convention that leaners behave as weak partisans.
+  Respondents who named a party at Q22b but have missing Q22d remain NA
+  — we cannot assign them a closeness level.
+
+Three country-elections are dropped because the DV is structurally
+incomplete per the codebook: **IND_2019** (E3024_4 unavailable — no
+degree data at all, only CloseLevel=0 possible), **LVA_2018** (E3024_1
+unavailable — no unattached category possible), and **NOR_2017**
+(E3024_4 has only two response categories — no "somewhat close" option,
+producing an empty CloseLevel=2).
+
+```{r}
+# DEPENDENT VARIABLE: PARTY CLOSENESS (CloseLevel, 0-3)
+
+# Clean the three raw variables
+# E3024_1: 0=No, 1=Yes; values above 1 are CSES missing codes → NA
+df$pid_close <- cl(df$E3024_1, 1)
+
+# E3024_2: 0=No, 1=Yes; values above 1 → NA
+# This variable is structurally NA for Q22a=Yes respondents (skip pattern)
+df$pid_closer <- cl(df$E3024_2, 1)
+
+# E3024_4: 1=Very close, 2=Somewhat, 3=Not very; values above 3 → NA
+# We immediately reverse so that higher values indicate stronger attachment
+df$pid_degree_raw <- cl(df$E3024_4, 3)
+df$pid_degree     <- 4 - df$pid_degree_raw  # 3=Very, 2=Somewhat, 1=Not very
+
+# Initialise CloseLevel as entirely missing
+df$close_level <- NA_integer_
+
+# 1. Assign unattached Closelevel 0
+no_close         <- (df$pid_close == 0)  & !is.na(df$pid_close)
+no_closer_na     <- is.na(df$pid_closer) | (df$pid_closer == 0)
+truly_unattached <- no_close & no_closer_na
+df$close_level[truly_unattached] <- 0L
+
+# 2. Assign closeness levels 1,2,3
+has_degree <- !is.na(df$pid_degree)
+eligible   <- has_degree & !truly_unattached
+df$close_level[eligible] <- df$pid_degree[eligible]
+
+# 3. Create ordered factor object
+df$close_ord <- factor(df$close_level,
+                       levels  = 0:3,
+                       ordered = TRUE,
+                       labels  = c("Unattached", "Not very close",
+                                   "Somewhat close", "Very close"))
+
+# 4. We check whether our logic worked
+cat("=== Cross-tab: Q22a x CloseLevel ===\n")
+print(table(Q22a       = df$pid_close,
+            CloseLevel = df$close_level,
+            useNA      = "ifany"))
+
+cat("\n=== Cross-tab: Q22b x CloseLevel (among Q22a=No) ===\n")
+sub_no <- df$pid_close == 0 & !is.na(df$pid_close)
+print(table(Q22b       = df$pid_closer[sub_no],
+            CloseLevel = df$close_level[sub_no],
+            useNA      = "ifany"))
+
+# 5. Drop studies where incomplete DV
+#   IND_2019, NOR_2017, LVA_2018: not administered or less categories
+cl_check <- df |>
+  filter(!is.na(close_level)) |>
+  group_by(study_id) |>
+  summarise(n_cats = length(unique(close_level)), .groups = "drop")
+
+drop_studies <- cl_check$study_id[cl_check$n_cats < 4]
+cat("\nDropped (incomplete DV categories):",
+    paste(sort(drop_studies), collapse = ", "), "\n")
+
+df_op <- df[!df$study_id %in% drop_studies, ]
+cat(sprintf("Estimation sample: %d rows | %d studies\n",
+            nrow(df_op), length(unique(df_op$study_id))))
+```
+
+```{r}
+# Countries where Q22a=No but Q22b is entirely missing
+check_b <- df |>
+  filter(pid_close == 0) |>
+  group_by(study_id) |>
+  summarise(
+    n_q22a_no    = n(),
+    n_q22b_valid = sum(!is.na(pid_closer)),
+    pct_missing  = round(mean(is.na(pid_closer)) * 100, 1),
+    .groups = "drop"
+  ) |>
+  filter(pct_missing > 90) |>  # countries where Q22b is essentially never asked
+  arrange(desc(pct_missing))
+
+print(check_b)
+```
+
+## Main Independent Variable: Populist Attitudes
+
+Populism (and populist attitudes) have three subdimensions:
+anti-elitism, people-centrism, manichean-outlook (also known as
+homogeneity). Operationalizing this through the CSES data is difficult.
+The committee board conflated populist left specific items with general
+populist items as well as nativist items with homogeneity dimension.
+
+However, operationalization is still possible. We use a mix of deductive
+and inductive approach and we follow Stefanelli and Castanho Da Silva
+(2025).
+
+Stefanelli starts from the full CSES battery and runs CFA to find which
+items best capture a latent factor. This is done to ensure that we are
+measuring a shared construct across countries. Without it, we could just
+be measuring noise. After that, Stefanelli selects three items with the
+highest and most stable factor loading— E3004_1, E3004_2, E3004_6 —
+across country-elections. Each item maps into one of the three
+dimensions of populism.
+
+We operationalize populist attitudes using the three-item scale
+developed by Castanho Silva et al. (2020) and applied by Stefanelli &
+Castanho Silva (2026) to CSES Module 5 data. The scale is derived
+inductively through confirmatory factor analysis conducted separately
+for each country-election: from the full seven-item CSES populism
+battery, the three items with the strongest and most stable factor
+loadings across all country-elections are retained. These are E3004_1
+('What people call compromise in politics is really just selling out
+one's principles'), E3004_2 ('Most politicians do not care about the
+people'), and E3004_6 ('The people, and not politicians, should make our
+most important policy decisions'). Notably, each item maps into a
+subdimension of populism.
+
+The remaining items are excluded for the following reasons. E3004_3
+('Politicians are trustworthy') measures political trust rather than
+anti-elitism — constructs that are empirically distinguishable (Geurkink
+et al. 2020). E3004_5 ('A strong leader who bends the rules is good')
+captures authoritarian regime preferences, a host ideology that can
+co-occur with populism but is not part of its thin ideological core
+(Mudde 2004,2007). E3004_4 and E3004_7 load adequately in some contexts
+but inconsistently across the full cross-national sample, particularly
+in non-Western and right-wing populist contexts, making them unsuitable
+for comparative analysis.
+
+The three retained items are scored on a 1-5 Likert scale, originally
+coded so that agreement scores low. We reverse each item so that higher
+values indicate stronger populist attitudes. The scale is computed as
+the unweighted mean of the three items, with listwise deletion within
+the scale: a respondent receives a score only if all three items are
+answered. This is because each respondent must have valid scores in each
+dimension, because populism is a non compensatory concept. We replicate
+all analyses using the broader Akkerman et al. (2014) five-item scale,
+which additionally includes E3004_4 and E3004_7, as a robustness check.
+
+For reference, the full CSES battery is:
+
+- E3004_1: Compromise is selling out one's principles (Manichaean)
+- E3004_2: Politicians do not care about the people (Anti-elitism)
+- E3004_3: Politicians are trustworthy (Anti-elitism, pro-establishment
+  wording)
+- E3004_4: Politicians are the main problem in this country
+  (Anti-elitism)
+- E3004_5: A strong leader who bends the rules is good (Authoritarian)
+- E3004_6: The people, not politicians, should make decisions
+  (People-centrism)
+- E3004_7: Politicians care only about the rich and powerful
+  (Anti-elitism)
+
+```{r}
+# First, clean all seven E3004 items using cl()
+for (i in 1:7) {
+  df_op[[paste0("e3004_", i)]] <- cl(df_op[[paste0("E3004_", i)]], 5)
+}
+
+# Reverse the three items so that high scores = more populist
+r1 <- rev5(df_op$e3004_1)  # Manichaean
+r2 <- rev5(df_op$e3004_2)  # Anti-elitism 
+r6 <- rev5(df_op$e3004_6)  # People-centrism
+
+# Compute the scale as the row mean of the three reversed items.
+df_op$pop_att <- rowMeans(cbind(r1, r2, r6), na.rm = FALSE)
+
+# wuttke scale: goertzian aggregatino
+df_op$pop_att_wuttke <- pmin(r1, r2, r6, na.rm = FALSE)
+
+
+# Verify: check how many valid scores we have and the distribution
+cat(sprintf("Populist attitudes: n_valid = %d | mean = %.2f | sd = %.2f\n",
+            sum(!is.na(df_op$pop_att)),
+            mean(df_op$pop_att, na.rm = TRUE),
+            sd(df_op$pop_att, na.rm = TRUE)))
+
+# Robustness: Akkerman et al. (2014) five-item scale
+r4 <- rev5(df_op$e3004_4)  # Politicians are the main problem
+r7 <- rev5(df_op$e3004_7)  # Politicians serve the rich
+
+df_op$pop_att_akk <- rowMeans(cbind(r1, r2, r4, r6, r7), na.rm = FALSE)
+```
+
+## Controls
+
+The first variable we include is nationalism. In the CSES codebook, we
+keep items mentioning the nation. We average over them.
+
+```{r}
+# We reverse the items, as they go from 1-5 we can use the function we already built
+n1 <- 5 - cl(df_op$E3006_1, 4) # Born in country
+n2 <- 5 - cl(df_op$E3006_2, 4) # Ancestry
+n3 <- 5 - cl(df_op$E3006_3, 4) # Language
+
+# We take the mean across the three items. Unlike populist attitudes, we allow 
+# respondents to just score in some of the dimensions but not others.
+df_op$nationalism <- rowMeans(cbind(n1, n2, n3), na.rm = TRUE)
+```
+
+We apply the same logic to anti-immigration attitudes
+
+```{r}
+# E3005_3: Assimilation. 1=Agree, 5=Disagree. (5 = Anti-assimilation)
+i3 <- cl(df_op$E3005_3, 5)
+
+# E3005_4: Economy. 1=Agree, 5=Disagree. (5 = Immigrants are bad for economy)
+i4 <- cl(df_op$E3005_4, 5)
+
+# E3005_5: Crime. 1=Agree, 5=Disagree. 
+# Must reverse so 5 = Agree (Immigrants increase crime)
+i5 <- 6 - cl(df_op$E3005_5, 5)
+
+# Average what is available
+df_op$immig_att <- rowMeans(cbind(i3, i4, i5), na.rm = TRUE)
+```
+
+Ideological extremism
+
+```{r}
+# E3020: left-right self-placement, 0=Left to 10=Right. Values above 10 → NA.
+# We compute distance from the ideological centre (5).
+df_op$lr_self    <- cl(df_op$E3020, 10)
+df_op$lr_extreme <- abs(df_op$lr_self - 5)
+```
+
+Interest in politics
+
+```{r}
+# E3001: interest in politics. 1=Very interested to 4=Not at all.
+# Reversed again with our function: high = more interested.
+df_op$pol_interest <- 5 - cl(df_op$E3001, 4)
+```
+
+Economic evaluation
+
+```{r}
+
+# Question: "Over the past twelve months, the state of the economy has..."
+# 1=Gotten much better, 2=Somewhat better, 3=Stayed the same,
+# 4=Somewhat worse, 5=Gotten much worse; 7/8/9 → NA
+# We reverse so that high scores indicate a positive economic evaluation.
+df_op$econ_eval <- rev5(cl(df_op$E3011, 5))
+```
+
+Other demographic variables
+
+```{r}
+# AGE (E1034 - E2001_Y)
+# Age is computed as interview year (E1034) minus birth year (E2001_Y).
+# Latvia 2018 fix: E1034 is missing for LVA_2018 in the raw CSES data.
+# We substitute the election year (2018) manually, following Stefanelli.
+df_op$E1034 <- as.numeric(df_op$E1034)
+df_op$E1034[df_op$E1004 == "LVA_2018" & is.na(df_op$E1034)] <- 2018
+df_op$age    <- df_op$E1034 - as.numeric(df_op$E2001_Y)
+df_op$age[df_op$age > 100 | df_op$age < 16] <- NA
+df_op$age_sc <- df_op$age / 10
+
+# EDUCATION (E2003)
+# ISCED level of education, running 0 (no schooling) to 9 (doctoral).
+df_op$education <- cl(df_op$E2003, 9)
+
+# INCOME (E2010)
+# Household income quintile: 1=Lowest to 5=Highest; values above 5 → NA.
+df_op$income <- cl(df_op$E2010, 5)
+
+# UNEMPLOYED (E2006)
+# Employment status variable. Code 7=Unemployed; values above 8 → NA.
+# We code a binary indicator: 1=Unemployed, 0=all other employment statuses.
+df_op$unemployed <- as.integer(cl(df_op$E2006, 8) == 7)
+
+# URBAN/RURAL (E2022)
+# 1=Rural, 2=Town, 3=Suburban, 4=Urban; values above 4 → NA.
+df_op$urban <- cl(df_op$E2022, 4)
+```
+
+Additional demographics
+
+```{r}
+# RELIGIOUS ATTENDANCE (E2014)
+# "How often do you attend religious services?"
+# 1=More than once a week, 2=Once a week, 3=Once a month,
+# 4=Only on special occasions, 5=Never; values above 6 → NA
+# We reverse so that high scores indicate more frequent attendance.
+df_op$relig_attend <- 7 - cl(df_op$E2014, 6)
+
+# UNION MEMBERSHIP (E2005)
+# 1=Current member, 2=Former member, 3=Never member; values above 3 → NA.
+# We code a binary indicator for current membership only.
+df_op$union_member <- as.integer(cl(df_op$E2005, 3) == 1)
+
+# GENDER (E2002)
+# 1=Male, 2=Female, 3=Other; values above 3 → NA
+# We create a binary indicator: 1=Female, 0=Male/Other
+df_op$female <- as.integer(cl(df_op$E2002, 3) == 2)
+```
+
+Democratic Satisfaction, External efficacy
+
+```{r}
+
+e3023_raw <- as.numeric(df_op$E3023)
+e3023_raw[e3023_raw == 6] <- 3       # middle category → midpoint
+e3023_raw[e3023_raw > 6]  <- NA      # 7, 8, 9 are CSES missing codes
+df_op$dem_sat <- 6 - e3023_raw       # reverse: 5=very satisfied, 1=not at all
+
+
+e1 <- cl(df_op$E3016_1, 5)
+e2 <- cl(df_op$E3016_2, 5)
+df_op$ext_efficacy <- rowMeans(cbind(e1, e2), na.rm = FALSE)
+df_op$ext_efficacy[rowSums(!is.na(cbind(e1, e2))) < 2] <- NA
+```
+
+### Is any country completely missing a control we use in the models?
+
+```{r}
+# Check which controls are missing entirely in which countries
+controls_to_check <- c("pol_interest", "lr_extreme",
+                       "female", "age_sc", "education", "income",
+                       "union_member", "unemployed", "relig_attend",
+                       "urban", "nationalism", "immig_att",  "dem_sat")
+
+missingness <- df_op |>
+  group_by(study_id) |>
+  summarise(across(all_of(controls_to_check),
+                   ~ round(mean(is.na(.)) * 100, 1)),
+            .groups = "drop") |>
+  arrange(study_id)
+
+# Show only countries with any variable > 50% missing
+has_problem <- apply(missingness[, -1] > 50, 1, any)
+print(as.data.frame(missingness[has_problem, ]), row.names = FALSE)
+```
+
+- `urban`: 100% missing in GBR_2017 and ITA_2018, 71.5% in USA_2016
+- `relig_attend`: 48.2% missing in GBR_2017, 61.8% in NLD_2017
+- `external efficacy` : 100% missing in SLV 2019
+- `lr_extreme`: 52.1% missing in MNE_2016
+- `income`: 100% missing in NLD_2017, 55.2% in PRT_2019, 30.9% in
+  ROU_2016
+
+# Descriptive statistics
+
+## Sample size for the main model, number of clusters, time span, countries covered,
+
+```{r, warning=FALSE}
+# FINAL SAMPLE CONSTRUCTION AND DESCRIPTIVE STATISTICS
+# Countries dropped: IND_2019, LVA_2018, NOR_2017, GBR_2017, ITA_2018, NLD_2017              
+additional_drops <- c("GBR_2017", "ITA_2018", "NLD_2017")# see reasons above
+df_op <- df_op[!df_op$study_id %in% additional_drops, ]
+
+cat(sprintf("Sample after all country exclusions: %d rows | %d studies\n",
+            nrow(df_op), length(unique(df_op$study_id))))
+
+# Define our main model variables
+main_vars <- c("close_ord", "pop_att",
+               "unemployed", "education", "urban", "income",
+               "union_member", "age_sc", "female",
+               "lr_extreme", "nationalism", "immig_att",
+               "pol_interest", "relig_attend", "lr_self",
+               "study_id")
+
+cc_main  <- complete.cases(df_op[main_vars])
+df_main  <- df_op[cc_main, ]
+
+cat(sprintf("Estimation sample: %d observations | %d clusters\n",
+            nrow(df_main), length(unique(df_main$study_id))))
+
+# Observations per study (cluster sizes)
+cluster_sizes <- df_main |>
+  group_by(study_id) |>
+  summarise(
+    n           = n(),
+    year        = unique(as.integer(sub(".*_(\\d{4})$", "\\1", study_id))),
+    pct_unattached = round(mean(close_level == 0) * 100, 1),
+    pct_not_very   = round(mean(close_level == 1) * 100, 1),
+    pct_somewhat   = round(mean(close_level == 2) * 100, 1),
+    pct_very       = round(mean(close_level == 3) * 100, 1),
+    mean_pop_att   = round(mean(pop_att, na.rm = TRUE), 2),
+    .groups = "drop"
+  ) |>
+  arrange(year, study_id)
+
+cat("\n=== OBSERVATIONS AND DV DISTRIBUTION BY STUDY ===\n")
+print(as.data.frame(cluster_sizes), row.names = FALSE)
+
+# Cluster sizes
+cluster_sizes <- df_main |>
+  group_by(study_id) |>
+  summarise(n = n(), .groups = "drop") |>
+  arrange(n)
+
+cat(sprintf("Smallest cluster: %s (n = %d)\n",
+            cluster_sizes$study_id[1], cluster_sizes$n[1]))
+cat(sprintf("Largest cluster:  %s (n = %d)\n",
+            cluster_sizes$study_id[nrow(cluster_sizes)],
+            cluster_sizes$n[nrow(cluster_sizes)]))
+cat(sprintf("Median cluster size: %d\n",
+            as.integer(median(cluster_sizes$n))))
+nrow(df_main)
+
+```
+
+- Clusters: 31
+
+- Time span: 2016 - 2021
+
+- Sample Size main model after listwise deletion: 33538
+
+- Smallest cluster: Finland 2019 (n = 243)
+
+- Largest: USA 2020 (n = 6173)
+
+- Median cluster = 843 observations.
+
+## Distribution of DV and main IV
+
+Plot of the percentage of the sample that falls in each category. Both
+for every country and for the pooled sample
+
+```{r}
+# Mapping our 31 cases
+country_names <- c(
+  "ALB_2017" = "Albania, 2017",
+  "AUT_2017" = "Austria, 2017",
+  "BELF2019" = "Belgium (Flanders), 2019",
+  "BELW2019" = "Belgium (Wallonia), 2019",
+  "BRA_2018" = "Brazil, 2018",
+  "CAN_2019" = "Canada, 2019",
+  "CHE_2019" = "Switzerland, 2019",
+  "CZE_2017" = "Czech Republic, 2017",
+  "CZE_2021" = "Czech Republic, 2021",
+  "DEU_2017" = "Germany, 2017",
+  "DEU_2021" = "Germany, 2021",
+  "DNK_2019" = "Denmark, 2019",
+  "FIN_2019" = "Finland, 2019",
+  "FRA_2017" = "France, 2017",
+  "GRC_2019" = "Greece, 2019",
+  "HUN_2018" = "Hungary, 2018",
+  "ISL_2016" = "Iceland, 2016",
+  "ISL_2017" = "Iceland, 2017",
+  "LTU_2020" = "Lithuania, 2020",
+  "MEX_2018" = "Mexico, 2018",
+  "MNE_2016" = "Montenegro, 2016",
+  "NLD_2021" = "Netherlands, 2021",
+  "NZL_2017" = "New Zealand, 2017",
+  "NZL_2020" = "New Zealand, 2020",
+  "POL_2019" = "Poland, 2019",
+  "PRT_2019" = "Portugal, 2019",
+  "ROU_2016" = "Romania, 2016",
+  "SLV_2019" = "El Salvador, 2019",
+  "SVK_2020" = "Slovakia, 2020",
+  "USA_2016" = "United States, 2016",
+  "USA_2020" = "United States, 2020"
+)
+
+# 1. Calculate Country-Level distribution and replace study_id with proper names
+dv_country <- df_main |>
+  group_by(study_id) |>
+  summarise(
+    Unattached       = mean(close_level == 0) * 100,
+    `Not very close` = mean(close_level == 1) * 100,
+    `Somewhat close` = mean(close_level == 2) * 100,
+    `Very close`     = mean(close_level == 3) * 100,
+    .groups          = "drop"
+  ) |>
+  mutate(study_id = coalesce(country_names[study_id], study_id)) |>
+  arrange(desc(Unattached)) |>
+  mutate(study_id = factor(study_id, levels = rev(study_id)))
+
+# 2. Calculate the Aggregate distribution over all
+dv_total <- df_main |>
+  summarise(
+    study_id         = "Aggregate",
+    Unattached       = mean(close_level == 0, na.rm = TRUE) * 100,
+    `Not very close` = mean(close_level == 1, na.rm = TRUE) * 100,
+    `Somewhat close` = mean(close_level == 2, na.rm = TRUE) * 100,
+    `Very close`     = mean(close_level == 3, na.rm = TRUE) * 100
+  )
+
+# 3. Combine with the country-level data
+dv_combined <- bind_rows(dv_total, dv_country)
+study_levels <- c(levels(dv_country$study_id), "Aggregate")
+dv_combined$study_id <- factor(dv_combined$study_id, levels = study_levels)
+
+# Calculate total number of rows to position the dashed line 
+n_rows <- length(levels(dv_combined$study_id))
+
+# 4. Change to long format (ggplot needs it)
+dv_long_final <- dv_combined |>
+  tidyr::pivot_longer(
+    cols      = c("Unattached", "Not very close", "Somewhat close", "Very close"),
+    names_to  = "Category",
+    values_to = "Percent"
+  ) |>
+  mutate(Category = factor(Category, 
+                           levels = c("Very close", "Somewhat close", 
+                                      "Not very close", "Unattached")))
+
+# 5. Final Plot
+p1_updated <- ggplot(dv_long_final, 
+                     aes(x = study_id, y = Percent, fill = Category)) +
+  geom_col(width = 0.8) +
+  geom_vline(xintercept = n_rows - 0.5, linetype = "dashed", color = "grey50") +
+  scale_fill_manual(
+    values = c("Unattached"       = "grey15",   
+               "Not very close"   = "grey45",   
+               "Somewhat close"   = "grey70",   
+               "Very close"       = "grey90"),  
+    guide  = guide_legend(reverse = TRUE)
+  ) +
+  coord_flip() +
+  labs(
+    x        = NULL,
+    y        = "Percentage of respondents (%)",
+    fill     = NULL 
+  ) +
+  theme_bw(base_size = 11) +
+  theme(legend.position    = "bottom",
+        panel.grid.major.y = element_blank())
+
+print(p1_updated)
+
+# 6. Export as pdf 
+ggsave("figure1_party_closeness.pdf", 
+       plot = p1_updated, 
+       width = 11,       
+       height = 7.5,     
+       dpi = 300)
+```
+
+Now we plot the Within variation of populist attitudes:
+
+```{r}
+# 1. Cleaning an names apllication
+df_base <- df_main %>%
+  filter(!is.na(pop_att)) %>%
+  mutate(study_name = coalesce(country_names[as.character(study_id)], as.character(study_id)))
+
+# 2. Aggregate df
+df_total <- df_base %>%
+  mutate(study_name = "Aggregate")
+
+# 3. We combine aggregate and individual
+df_combined <- bind_rows(df_total, df_base)
+
+# 4. Put in the right order
+country_order <- df_base %>%
+  group_by(study_name) %>%
+  summarise(mean_pop = mean(pop_att, na.rm = TRUE)) %>%
+  arrange(mean_pop) %>%
+  pull(study_name)
+
+# 5. Factor levels, group size and specific means
+df_combined <- df_combined %>%
+  mutate(study_name = factor(study_name, levels = c("Aggregate", country_order))) %>%
+  group_by(study_name) %>%
+  mutate(
+    n_study = n(),
+    facet_mean = mean(pop_att, na.rm = TRUE)
+  ) %>% 
+  ungroup()
+
+# 6. Calculate the mean from the original data
+grand_mean <- mean(df_base$pop_att, na.rm = TRUE)
+
+# 7. Create a clean summary dataframe 
+df_means_label <- df_combined %>%
+  group_by(study_name) %>%
+  summarise(
+    facet_mean = first(facet_mean),
+    x_pos = 1.4,  
+    y_pos = 0.50  
+  )
+
+# 8. Plotting 
+p_iv_facets <- ggplot(df_combined, aes(x = pop_att)) +
+  geom_histogram(aes(weight = 1/n_study), 
+                 fill = "grey75", color = "black", 
+                 binwidth = 0.35) + 
+  geom_text(data = df_means_label, 
+            aes(x = x_pos, y = y_pos, label = sprintf("M = %.2f", facet_mean)),
+            color = "grey20", size = 3.5, fontface = "italic", hjust = 0, inherit.aes = FALSE) +
+  
+  geom_vline(aes(xintercept = grand_mean, linetype = "Aggregate Mean"), 
+             color = "red", alpha = 0.7, linewidth = 0.7) +
+  
+  scale_linetype_manual(name = NULL, values = c("Aggregate Mean" = "dashed")) +
+  
+  facet_wrap(~study_name, ncol = 6) + 
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1), limits = c(0, 0.55)) +
+  theme_bw(base_size = 14) + 
+  labs(
+    title    = NULL, 
+    subtitle = NULL, 
+    x        = "Populist Attitudes (1-5)",
+    y        = "Percentage of Respondents"
+  ) +
+  theme(
+    strip.background = element_rect(fill = "white", color = "black"),
+    strip.text       = element_text(size = 10, face = "bold"), 
+    legend.position  = "bottom",
+    legend.key       = element_blank(),
+    legend.text      = element_text(size = 12)
+  )
+
+print(p_iv_facets)
+
+# 9. Export as pdf 
+ggsave("figure2_populism_distributions.pdf", 
+       plot = p_iv_facets, 
+       width = 12, 
+       height = 9, 
+       dpi = 300)
+```
+
+## Summary Statistics Table
+
+```{r}
+# Helper function 
+get_stats <- function(var_name, clean_name) {
+  vec <- df_main[[var_name]]
+  data.frame(
+    Variable = clean_name,
+    N = as.character(sum(!is.na(vec))),
+    Mean = sprintf("%.2f", mean(vec, na.rm = TRUE)),
+    `Std. Dev.` = sprintf("%.2f", sd(vec, na.rm = TRUE)),
+    Min = sprintf("%.1f", min(vec, na.rm = TRUE)),
+    Max = sprintf("%.1f", max(vec, na.rm = TRUE)),
+    check.names = FALSE
+  )
+}
+
+# 1. Build the data frame 
+sum_df <- bind_rows(
+  get_stats("pop_att", "Populist Attitudes (1-5)"),
+  
+  get_stats("lr_extreme", "Ideological Extremity (0-5)"),
+  get_stats("nationalism", "Nationalism (1-4)"),
+  get_stats("immig_att", "Anti-Immigration Attitudes (1-5)"),
+  get_stats("pol_interest", "Political Interest (1-4)"),
+  
+  get_stats("unemployed", "Unemployed (0-1)"),
+  get_stats("education", "Education (ISCED 0-9)"),
+  get_stats("urban", "Urban/Rural (1-4)"),
+  get_stats("income", "Income (Quintile 1-5)"),
+  get_stats("union_member", "Union Member (0-1)"),
+  get_stats("age_sc", "Age (Decades)"),
+  get_stats("female", "Female (0-1)"),
+  get_stats("relig_attend", "Religious Attendance (1-6)")
+)
+
+# 2. Render to Latex
+kbl(
+  sum_df,
+  format = "latex",
+  booktabs = TRUE,
+  caption = "Summary Statistics of Independent Variables (Estimation Sample)",
+  align = c("l", "r", "r", "r", "r", "r")
+) |>
+  kable_styling(latex_options = c("hold_position")) |>
+  pack_rows("Main Independent Variable", 1, 1, italic = TRUE) |>
+  pack_rows("Political Attitudes", 2, 5, italic = TRUE) |>
+  pack_rows("Socio-Demographics", 6, 13, italic = TRUE)
+```
+
+# Modeling
+
+## Table: Estimation
+
+We estimate [three nested specifications]{.underline} of the ordered
+logit model.
+
+The [dependent]{.underline} variable is close_ord (ordered factor, 0-3).
+[Fixed effects]{.underline} are included as factor(study_id) dummy
+variables.
+
+USA_2020 is set as the [reference]{.underline} country because it sits
+near the cross-national median on populist attitudes,
+
+[Standard errors]{.underline} are clustered by study_id using the
+sandwich estimator (vcovCL from the sandwich package), which allows
+arbitrary within-cluster correlation without assuming independence
+across respondents in the same country-election.
+
+We estimate three models:
+
+- M1: Minimal — core confounders only.
+
+- M2: Main — full theoretically justified specification
+
+- M3: This tests whether the effect of populism is only an indirect one
+  through democratic satisfaction, external efficacy etc..
+
+```{r}
+# We put USA as reference 
+df_main <- df_main |>
+  mutate(study_id = relevel(factor(study_id), ref = "USA_2020"))
+
+# MODEL 1: MINIMAL SPECIFICATION
+m1 <- clm(
+  close_ord ~ pop_att +
+    unemployed +income + union_member + education + urban + age_sc + female + relig_attend +
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+# MODEL 2: MAIN SPECIFICATION
+# Adds ideological extremity, nationalism,
+# immigration attitudes, political interest
+m2 <- clm(
+  close_ord ~ pop_att +
+    unemployed + education + urban + income +
+    union_member + age_sc + female + relig_attend +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + 
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+# MODEL 3
+m3_stress <- clm(
+  close_ord ~ pop_att +
+    unemployed + education + urban + income +
+    union_member + age_sc + female + relig_attend +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + 
+    dem_sat + ext_efficacy + econ_eval +          
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+vcov_m1 <- vcovCL(m1, cluster = df_main$study_id, type = "HC1")
+vcov_m2 <- vcovCL(m2, cluster = df_main$study_id, type = "HC1")
+vcov_m3_stress <- vcovCL(m3_stress,
+                          cluster = df_main$study_id,
+                          type    = "HC1")
+
+# Quick check: compare naive vs clustered SE for pop_att
+cat("=== SE COMPARISON: pop_att ===\n")
+cat(sprintf("M1 naive: %.4f | clustered: %.4f\n",
+            sqrt(diag(vcov(m1)))["pop_att"],
+            sqrt(diag(vcov_m1))["pop_att"]))
+cat(sprintf("M2 naive: %.4f | clustered: %.4f\n",
+            sqrt(diag(vcov(m2)))["pop_att"],
+            sqrt(diag(vcov_m2))["pop_att"]))
+cat(sprintf("M3 naive: %.4f | clustered: %.4f\n",
+            sqrt(diag(vcov(m3_stress)))["pop_att"],
+            sqrt(diag(vcov_m3_stress))["pop_att"]))
+
+
+# STEP 3: Results in Latex table
+
+options(modelsummary_factory_latex = "kableExtra")
+options(modelsummary_format_numeric_latex = "plain")
+
+# 1. Map the thresholds and the variables. 
+coef_labels <- c(
+  "pop_att"      = "Populist attitudes",
+  "unemployed"   = "Unemployed",
+  "education"    = "Education (ISCED)",
+  "urban"        = "Urban/rural",
+  "income"       = "Income (quintile)",
+  "union_member" = "Union member",
+  "age_sc"       = "Age (\\textdiv 10)",
+  "female"       = "Female",
+  "relig_attend" = "Religious attendance",      
+  "lr_extreme"   = "Ideological extremity",
+  "nationalism"  = "Nationalism",
+  "immig_att"    = "Anti-immigration attitudes",
+  "pol_interest" = "Political interest",
+  "dem_sat"      = "Satisfaction with democracy",
+  "ext_efficacy" = "External political efficacy",
+  "econ_eval"    = "Economic evaluation",
+  "0|1"          = "Threshold: Unattached | Not very close ($\\tau_1$)",
+  "1|2"          = "Threshold: Not very close | Somewhat close ($\\tau_2$)",
+  "2|3"          = "Threshold: Somewhat close | Very close ($\\tau_3$)"
+)
+
+# 2. Add the Fixed Effects indicator row 
+extra_stats <- data.frame(
+  term        = c("Country-Election Fixed Effects", "Log-Likelihood", "AIC"),
+  `M1`        = c("Yes", round(as.numeric(logLik(m1)), 2), round(AIC(m1), 2)),
+  `Main (M2)` = c("Yes", round(as.numeric(logLik(m2)), 2), round(AIC(m2), 2)),
+  `M3`        = c("Yes", round(as.numeric(logLik(m3_stress)), 2), round(AIC(m3_stress), 2)),
+  check.names = FALSE
+)
+
+# 3. Note text
+note_text <- "The table displays coefficients from three ordered logit regression models. Standard errors are reported in parenthesis and clustered at the country-election level. Fixed effects are included but not displayed. Models 1 and 2 have 31 clusters, while El Salvador (2019) is excluded from Model 3 due to missingness in the external efficacy variable. * p < 0.05, ** p < 0.01, *** p < 0.001."
+
+# 4. Generate the table
+modelsummary(
+  models    = list("M1" = m1, "Main (M2)" = m2, "M3" = m3_stress),
+  vcov      = list(vcov_m1, vcov_m2, vcov_m3_stress),
+  add_rows  = extra_stats,
+  coef_map  = coef_labels,
+  stars     = c("*" = 0.05, "**" = 0.01, "***" = 0.001),
+  gof_map   = list(list("raw" = "nobs", "clean" = "N", "fmt" = 0)),
+  title     = "Ordered Logit Models: Populist Attitudes and Party Closeness",
+  output    = "latex",
+  booktabs  = TRUE,
+  escape    = FALSE
+) |> 
+  kableExtra::footnote(
+    general = note_text,
+    general_title = "Note: ",
+    threeparttable = TRUE,
+    footnote_as_chunk = TRUE
+  )
+```
+
+## Simulation
+
+### First differences
+
+```{r}
+# CHUNK 1: FIRST DIFFERENCES — MAIN TEXT FIGURES
+set.seed(2026)
+n_sims <- 1000
+
+# STEP 1: Within country variation (Mummolo & Peterson 2018)
+df_main <- df_main |>
+  group_by(study_id) |>
+  mutate(
+    country_mean_pop = mean(pop_att, na.rm = TRUE),
+    p10_local = quantile(pop_att, 0.10, na.rm = TRUE),
+    p25_local = quantile(pop_att, 0.25, na.rm = TRUE),
+    p75_local = quantile(pop_att, 0.75, na.rm = TRUE),
+    p90_local = quantile(pop_att, 0.90, na.rm = TRUE)
+  ) |>
+  ungroup()
+
+# The residual is the pure within-country deviation from the local mean.
+df_main$pop_resid <- df_main$pop_att - df_main$country_mean_pop
+
+# Calculate the size of these within-country shifts.
+# p10 to p90 covers 80% of voters. p25 to p75 (IQR) covers 50%.
+
+# STEP 2: Uncertainty simulation
+theta_hat <- coef(m2)
+sim_draws <- mvrnorm(n = n_sims, mu = theta_hat, Sigma = vcov_m2)
+
+idx_thresh <- 1:3
+idx_beta   <- 4:length(theta_hat)
+
+# STEP 3: OVA
+X_base  <- model.matrix(formula(m2)[-2], data = df_main)[, -1]
+pop_col <- which(colnames(X_base) == "pop_att")
+
+# STEP 4: 4 hypotheticals 
+# We create 4 hypothetical universes (Low/High for 80% spread, Low/High for IQR)
+X_low_80  <- X_base
+X_high_80 <- X_base
+X_low_iqr  <- X_base
+X_high_iqr <- X_base
+
+# Mummolo approach: We set every voter to their specific country's mean, 
+# PLUS the standardized within-country shock we calculated earlier.
+X_low_80[, pop_col]  <- df_main$p10_local
+X_high_80[, pop_col] <- df_main$p90_local
+
+X_low_iqr[, pop_col]  <- df_main$p25_local
+X_high_iqr[, pop_col] <- df_main$p75_local
+
+# Storage for the simulated first differences
+fd_0_80 <- numeric(n_sims); fd_1_80 <- numeric(n_sims)
+fd_2_80 <- numeric(n_sims); fd_3_80 <- numeric(n_sims)
+
+fd_0_iqr <- numeric(n_sims); fd_1_iqr <- numeric(n_sims)
+fd_2_iqr <- numeric(n_sims); fd_3_iqr <- numeric(n_sims)
+
+# STEP 5: Running our simulation
+for (s in 1:n_sims) {
+  
+  # Pull the specific thresholds and betas for this specific draw
+  zeta <- sim_draws[s, idx_thresh]
+  beta <- sim_draws[s, idx_beta]
+  
+  # Calculate the linear predictor (eta) for all universes
+  eta_low_80  <- X_low_80  %*% beta
+  eta_high_80 <- X_high_80 %*% beta
+  eta_low_iqr  <- X_low_iqr  %*% beta
+  eta_high_iqr <- X_high_iqr %*% beta
+
+  # Calculate probabilities for the 10th to 90th percentile shift
+  p0_low_80 <- plogis(zeta[1] - eta_low_80)
+  p0_high_80 <- plogis(zeta[1] - eta_high_80)
+  p1_low_80 <- plogis(zeta[2] - eta_low_80) - plogis(zeta[1] - eta_low_80)
+  p1_high_80 <- plogis(zeta[2] - eta_high_80) - plogis(zeta[1] - eta_high_80)
+  p2_low_80 <- plogis(zeta[3] - eta_low_80) - plogis(zeta[2] - eta_low_80)
+  p2_high_80 <- plogis(zeta[3] - eta_high_80) - plogis(zeta[2] - eta_high_80)
+  p3_low_80 <- 1 - plogis(zeta[3] - eta_low_80)
+  p3_high_80 <- 1 - plogis(zeta[3] - eta_high_80)
+  
+  # Store the difference in means across all 33,538 voters for this draw
+  fd_0_80[s] <- mean(p0_high_80) - mean(p0_low_80)
+  fd_1_80[s] <- mean(p1_high_80) - mean(p1_low_80)
+  fd_2_80[s] <- mean(p2_high_80) - mean(p2_low_80)
+  fd_3_80[s] <- mean(p3_high_80) - mean(p3_low_80)
+  
+  # Calculate probabilities for the 25th to 75th (IQR) shift
+  p0_low_iqr <- plogis(zeta[1] - eta_low_iqr)
+  p0_high_iqr <- plogis(zeta[1] - eta_high_iqr)
+  p1_low_iqr <- plogis(zeta[2] - eta_low_iqr) - plogis(zeta[1] - eta_low_iqr)
+  p1_high_iqr <- plogis(zeta[2] - eta_high_iqr) - plogis(zeta[1] - eta_high_iqr)
+  p2_low_iqr <- plogis(zeta[3] - eta_low_iqr) - plogis(zeta[2] - eta_low_iqr)
+  p2_high_iqr <- plogis(zeta[3] - eta_high_iqr) - plogis(zeta[2] - eta_high_iqr)
+  p3_low_iqr <- 1 - plogis(zeta[3] - eta_low_iqr)
+  p3_high_iqr <- 1 - plogis(zeta[3] - eta_high_iqr)
+  
+  fd_0_iqr[s] <- mean(p0_high_iqr) - mean(p0_low_iqr)
+  fd_1_iqr[s] <- mean(p1_high_iqr) - mean(p1_low_iqr)
+  fd_2_iqr[s] <- mean(p2_high_iqr) - mean(p2_low_iqr)
+  fd_3_iqr[s] <- mean(p3_high_iqr) - mean(p3_low_iqr)
+}
+
+# STEP 6: Summary and formatting for plotting the results
+# Calculate the mean (point estimate) and 95% CI for each category
+summarize_fd <- function(fd0, fd1, fd2, fd3, shift_label) {
+  bind_rows(
+    data.frame(group = "Unattached",     est = mean(fd0), low = quantile(fd0, 0.025), high = quantile(fd0, 0.975)),
+    data.frame(group = "Not very close", est = mean(fd1), low = quantile(fd1, 0.025), high = quantile(fd1, 0.975)),
+    data.frame(group = "Somewhat close", est = mean(fd2), low = quantile(fd2, 0.025), high = quantile(fd2, 0.975)),
+    data.frame(group = "Very close",     est = mean(fd3), low = quantile(fd3, 0.025), high = quantile(fd3, 0.975))
+  ) |> mutate(Shift = shift_label)
+}
+df_80  <- summarize_fd(fd_0_80, fd_1_80, fd_2_80, fd_3_80, "10th to 90th Percentile")
+df_iqr <- summarize_fd(fd_0_iqr, fd_1_iqr, fd_2_iqr, fd_3_iqr, "25th to 75th Percentile (IQR)")
+# Combine into one dataset and set factor levels for ordering in the plot
+fd_combined <- bind_rows(df_80, df_iqr) |>
+  mutate(group = factor(group, levels = rev(c("Unattached", "Not very close", 
+                                              "Somewhat close", "Very close"))),
+         Shift = factor(Shift, levels = c("10th to 90th Percentile", 
+                                          "25th to 75th Percentile (IQR)")))
+
+# STEP 7: GENERATE THE COMBINED PLOT
+p_combined <- ggplot(fd_combined, aes(x = est, y = group, color = Shift)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "black", linewidth = 0.8) +
+  geom_pointrange(aes(xmin = low, xmax = high), 
+                  position = position_dodge(width = 0.4),
+                  size = 1, linewidth = 1.2) +
+  scale_color_manual(values = c("10th to 90th Percentile" = "black", 
+                                "25th to 75th Percentile (IQR)" = "#969696"),
+                     name = "Simulated Shift:") +
+scale_x_continuous(labels = scales::label_number(scale = 100, accuracy = 0.1)) +  labs(
+    x = "Change in predicted probability (Percentage Points)",
+    y = NULL
+  ) +
+  theme_bw(base_size = 14) +
+  theme(
+    legend.position = "bottom",
+    legend.text = element_text(size = 12),
+    legend.title = element_text(size = 14),
+    panel.grid.major.y = element_blank() 
+  )
+print(p_combined)
+
+# Export plot as pdf
+ggsave("figure3_populism_fd.pdf", plot = p_combined, width = 10, height = 6, dpi = 300)
+
+# Automatic output of interpretation 
+for (i in 1:nrow(df_iqr)) {
+  cat_name <- df_iqr$group[i]
+  
+  est_pct  <- df_iqr$est[i] * 100
+  low_pct  <- df_iqr$low[i] * 100
+  high_pct <- df_iqr$high[i] * 100
+  
+  direction <- ifelse(est_pct > 0, "increase", "decrease")
+  
+  cat(sprintf("=== %s ===\n", cat_name))
+  cat(sprintf("On average, moving from the 25th percentile to the 75th percentile of populist attitudes within a country-election is associated with a %.1f percentage point %s [95%% CI: %.1f, %.1f] in the probability of feeling '%s'.\n\n", 
+              abs(est_pct), direction, low_pct, high_pct, tolower(cat_name)))
+}
+```
+
+### Predicted Probabilities
+
+```{r}
+# set replication again
+set.seed(2026)
+n_sims <- 1000
+
+# STEP 1: Mummolo & Peterson 
+q_grid <- seq(0.05, 0.95, length.out = 30)
+
+# STEP 2: Uncertainty simulation
+theta_hat <- coef(m2)
+sim_draws <- mvrnorm(n = n_sims, mu = theta_hat, Sigma = vcov_m2)
+
+zeta <- sim_draws[, 1:3]                 
+beta <- sim_draws[, 4:length(theta_hat)] 
+
+# STEP 3:  Matrix for OVA
+X_base  <- model.matrix(formula(m2)[-2], data = df_main)[, -1]
+pop_col <- which(colnames(X_base) == "pop_att")
+
+# STEP 4: Important: here we use vectors as its much faster
+results_list <- list()
+
+for (q in q_grid) {
+  
+  # Compute this specific percentile for each country
+  local_q_vals <- ave(df_main$pop_att, df_main$study_id, 
+                      FUN = function(x) quantile(x, probs = q, na.rm = TRUE))
+  
+  X_cf <- X_base
+  X_cf[, pop_col] <- local_q_vals
+  
+  eta <- X_cf %*% t(beta)
+  
+  # Translate to probabilities using the logit link 
+  p0_mat <- plogis(sweep(-eta, 2, zeta[, 1], "+"))
+  p1_mat <- plogis(sweep(-eta, 2, zeta[, 2], "+")) - p0_mat
+  p2_mat <- plogis(sweep(-eta, 2, zeta[, 3], "+")) - plogis(sweep(-eta, 2, zeta[, 2], "+"))
+  p3_mat <- 1 - plogis(sweep(-eta, 2, zeta[, 3], "+"))
+  
+  # Average across all N voters to get the 1000 simulated expected values
+  prob_0_sims <- colMeans(p0_mat)
+  prob_1_sims <- colMeans(p1_mat)
+  prob_2_sims <- colMeans(p2_mat)
+  prob_3_sims <- colMeans(p3_mat)
+  
+  # Store the point estimates and 95% CIs
+  results_list[[as.character(q)]] <- bind_rows(
+    data.frame(group = "Unattached",     dev = q, est = mean(prob_0_sims), low = quantile(prob_0_sims, 0.025), high = quantile(prob_0_sims, 0.975)),
+    data.frame(group = "Not very close", dev = q, est = mean(prob_1_sims), low = quantile(prob_1_sims, 0.025), high = quantile(prob_1_sims, 0.975)),
+    data.frame(group = "Somewhat close", dev = q, est = mean(prob_2_sims), low = quantile(prob_2_sims, 0.025), high = quantile(prob_2_sims, 0.975)),
+    data.frame(group = "Very close",     dev = q, est = mean(prob_3_sims), low = quantile(prob_3_sims, 0.025), high = quantile(prob_3_sims, 0.975))
+  )
+}
+
+plot_data <- bind_rows(results_list) |>
+  mutate(group = factor(group, levels = c("Unattached", "Not very close",
+                                          "Somewhat close", "Very close")))
+
+# STEP 5: Plotting the Curve
+global_max <- max(plot_data$high)
+
+p_curves_fixed <- ggplot(plot_data, aes(x = dev, y = est)) +
+  
+  # Prob curves and 95% CI
+  geom_line(linewidth = 1.2, color = "black") +
+  geom_ribbon(aes(ymin = low, ymax = high), alpha = 0.2, fill = "black", color = NA) +
+  
+  # Lines for reference (10th and 90th percentiles)
+  geom_vline(xintercept = c(0.10, 0.90), linetype = "twodash", color = "black") +
+  
+  facet_wrap(~ group, ncol = 2) +
+  
+  # Formats and Labels
+  scale_x_continuous(labels = scales::percent_format(accuracy = 1), limits = c(0.05, 0.95)) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1), limits = c(0, global_max * 1.05)) +
+  labs(
+    x = "Within-Country Percentile of Populist Attitudes",
+    y = "Expected Probability"
+  ) +
+  theme_bw(base_size = 14, base_family = "serif") +
+  theme(
+    plot.title = element_blank(), 
+    strip.background = element_rect(fill = "gray90", color = "black"),
+    strip.text = element_text(face = "bold", size = 12),
+    panel.grid.minor = element_blank(),
+    panel.spacing.x = unit(1.5, "lines")
+  )
+
+print(p_curves_fixed)
+
+# Save 
+ggsave("figure4.pdf", plot = p_curves_fixed, width = 8, height = 5, dpi = 300)
+```
+
+# Robustness
+
+## Model Fit
+
+### Confusion table
+
+```{r}
+# BLOCK 1: Confusion matrix and predictive accuracy
+
+# 1. Generate predicted classes from the main model
+predicted_classes <- predict(m2, newdata = df_main, type = "class")$fit
+
+# 2. Get the ACTUAL values
+actual_classes <- df_main$close_ord 
+
+# 3. Build the matrix
+conf_matrix <- table(Actual = actual_classes, Predicted = predicted_classes)
+cat("=== Confusion Matrix (Counts) ===\n")
+print(conf_matrix)
+
+# 3b. Confusion Matrix in Overall Percentages 
+conf_matrix_pct_total <- (conf_matrix / sum(conf_matrix)) * 100
+cat("\n=== Confusion Matrix (Overall Percentages) ===\n")
+print(round(conf_matrix_pct_total, 2))
+
+# 3c. Confusion Matrix in Row-wise Percentages 
+conf_matrix_pct_row <- prop.table(conf_matrix, margin = 1) * 100
+cat("\n=== Confusion Matrix (Row-wise Percentages / Recall) ===\n")
+print(round(conf_matrix_pct_row, 2))
+
+# 4. Calculate Overall Accuracy we achieve
+hit_rate <- sum(diag(conf_matrix)) / sum(conf_matrix)
+cat("\nHit Rate (Accuracy):", round(hit_rate * 100, 2), "%\n\n")
+
+# BLOCK 2: No information rate
+
+# 1. Get the frequency table 
+raw_counts <- table(df_main$close_ord)
+
+# 2. Identify the modal category / the most common one
+modal_cat   <- names(which.max(raw_counts))
+modal_count <- max(raw_counts)
+total_sample <- sum(raw_counts)
+
+# 3. Calculate the baseline accuracy
+baseline_accuracy <- (modal_count / total_sample) * 100
+
+# Print the result
+cat("=== Naive Modal Guessing Baseline ===\n")
+cat(sprintf("The modal category in the data is: '%s'\n", modal_cat))
+cat(sprintf("If you guessed '%s' for all %d respondents, you would get exactly %d correct.\n", 
+            modal_cat, total_sample, modal_count))
+cat(sprintf("Baseline Accuracy (No Information Rate): %.2f%%\n\n", baseline_accuracy))
+
+# BLOCK 3: MEAN ABSOLUTE ERROR (MAE)
+
+# 1 Create mapping 
+category_map <- c(
+  "Unattached" = 0, 
+  "Not very close" = 1, 
+  "Somewhat close" = 2, 
+  "Very close" = 3
+)
+
+# 2. Apply the mapping to both actual and predicted classes
+actual_numeric <- category_map[as.character(actual_classes)]
+predicted_numeric <- category_map[as.character(predicted_classes)]
+
+# 3. Calculate the absolute distance for every single prediction
+absolute_errors <- abs(actual_numeric - predicted_numeric)
+
+# 4. Calculate the Mean Absolute Error
+mae <- mean(absolute_errors, na.rm = TRUE)
+
+# Print the result
+cat("=== Mean Absolute Error (MAE) ===\n")
+cat(sprintf("On average, the model's predictions are %.3f categories off.\n\n", mae))
+
+# BLOCK 5: Percentage reduction error
+
+# 1. Totoal N
+total_n <- sum(conf_matrix)
+
+# 2. Errors made by guessing modal category
+errors_baseline <- total_n - max(raw_counts)
+
+# 3. Errors made by main regression model
+errors_model <- total_n - sum(diag(conf_matrix))
+
+# 4. Calculate the Reduction in Error
+pre <- (errors_baseline - errors_model) / errors_baseline
+
+# Print the result
+cat("=== Percentage Reduction in Error (PRE) ===\n")
+cat(sprintf("The model reduces classification error by %.2f%%\n\n", pre * 100))
+
+
+```
+
+```{r, results='asis'}
+# BLOCK 6: Generate Latex for Paper
+print_latex_tables <- function() {
+  
+  # Confusion
+  cat("\\begin{table}[htbp]\n")
+  cat("\\centering\n")
+  cat("\\caption{Confusion Matrix: Actual vs. Predicted Categories (Counts and Row \\%)}\n")
+  cat("\\label{tab:confusion_matrix}\n")
+  cat("\\begin{tabular}{l", rep("c", ncol(conf_matrix)), "}\n", sep="")
+  cat("\\hline\\hline\n")
+  cat("Actual / Predicted & ", paste(colnames(conf_matrix), collapse = " & "), " \\\\\n")
+  cat("\\hline\n")
+  
+  for (i in 1:nrow(conf_matrix)) {
+    row_label <- rownames(conf_matrix)[i]
+    counts <- conf_matrix[i, ]
+    pct_values <- prop.table(conf_matrix, margin = 1)[i, ] * 100
+    cell_strings <- paste0(counts, " (", format(round(pct_values, 1), nsmall = 1), "\\%)")
+    cat(row_label, " & ", paste(cell_strings, collapse = " & "), " \\\\\n", sep="")
+  }
+  
+  cat("\\hline\\hline\n")
+  cat("\\end{tabular}\n")
+  cat("\\end{table}\n\n\n")
+  
+  # Our perfomance metrics
+  cat("\\begin{table}[htbp]\n")
+  cat("\\centering\n")
+  cat("\\caption{Model Predictive Performance Summary Metrics}\n")
+  cat("\\label{tab:model_performance}\n")
+  cat("\\begin{tabular}{lc}\n")
+  cat("\\hline\\hline\n")
+  cat("Performance Metric & Value \\\\\n")
+  cat("\\hline\n")
+  cat("Overall Accuracy (Hit Rate) & ", format(round(hit_rate * 100, 2), nsmall = 2), "\\% \\\\\n", sep="")
+  cat("Baseline Accuracy (No Information Rate) & ", format(round(baseline_accuracy, 2), nsmall = 2), "\\% \\\\\n", sep="")
+  cat("Mean Absolute Error (MAE) & ", format(round(mae, 3), nsmall = 3), " categories \\\\\n", sep="")
+  cat("Proportionate Reduction in Error (PRE) & ", format(round(pre * 100, 2), nsmall = 2), "\\% \\\\\n", sep="")
+  cat("\\hline\\hline\n")
+  cat("\\end{tabular}\n")
+  cat("\\end{table}\n")
+}
+
+# Execute the function to print
+print_latex_tables()
+```
+
+## Brant test
+
+```{r}
+df_main$study_id2 <- as.factor(df_main$study_id)
+
+# 1. Run the model without the factor() 
+m2_polr <- polr(
+  close_ord ~ pop_att +
+    unemployed + education + urban + income +
+    union_member + age_sc + female +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend +
+    study_id2,   
+  data   = df_main,
+  method = "logistic",
+  Hess   = TRUE    
+)
+
+brant_result <- brant(m2_polr)
+print(brant_result)
+
+print_brant_latex_polished <- function(brant_obj) {
+  # 1. Convert the brant result to df
+  brant_df <- as.data.frame(brant_obj)
+  
+  # 2. Filter out the dummy rows
+  clean_df <- brant_df[!grepl("study_id2", rownames(brant_df)), ]
+  
+  # 3. Create a mapping 
+  name_map <- c(
+    "Omnibus"      = "Omnibus",
+    "pop_att"      = "Populist attitudes",
+    "unemployed"   = "Unemployed",
+    "education"    = "Education",
+    "urban"        = "Urban residency",
+    "income"       = "Income",
+    "union_member" = "Union member",
+    "age_sc"       = "Age (scaled)",
+    "female"       = "Female",
+    "lr_extreme"   = "Left-right extremism",
+    "nationalism"  = "Nationalism",
+    "immig_att"    = "Immigration attitudes",
+    "pol_interest" = "Political interest",
+    "relig_attend" = "Religious attendance"
+  )
+  
+  # 4. Start printing Latex
+  cat("\\begin{table}[htbp]\n")
+  cat("\\centering\n")
+  cat("\\caption{Brant Test for Parallel Regression Assumption}\n")
+  cat("\\label{tab:brant_test}\n")
+  cat("\\begin{tabular}{lccc}\n")
+  cat("\\hline\\hline\n")
+  cat("Variable & $\\chi^2$ & df & $p$-value \\\\\n")
+  cat("\\hline\n")
+  
+  # 5. Loop through variables and map names
+  for (i in 1:nrow(clean_df)) {
+    raw_name <- rownames(clean_df)[i]
+    
+    # Use the clean label if it exists in our map; otherwise, fallback to raw name
+    if (raw_name %in% names(name_map)) {
+      display_name <- name_map[raw_name]
+    } else {
+      # Escape underscores for any unmapped variables just in case
+      display_name <- gsub("_", "\\\\_", raw_name)
+    }
+    
+    chi2   <- format(round(clean_df$X2[i], 2), nsmall = 2)
+    df_val <- clean_df$df[i]
+    p_val  = clean_df$probability[i]
+    
+    # Format p-values 
+    if (p_val < 0.001) {
+      p_string <- "$< 0.001$"
+    } else {
+      p_string <- format(round(p_val, 3), nsmall = 3)
+    }
+    
+    cat(display_name, " & ", chi2, " & ", df_val, " & ", p_string, " \\\\\n", sep="")
+  }
+  
+  cat("\\hline\\hline\n")
+  cat("\\multicolumn{4}{l}{\\small\\textit{Note:} $H_0$: Parallel Regression Assumption holds.}\\\\\n")
+  cat("\\end{tabular}\n")
+  cat("\\end{table}\n")
+}
+
+# Run the function on brant result
+print_brant_latex_polished(brant_result)
+```
+
+## Two stage model
+
+Our Model has two stages now: first a binary logit for unattached and
+any attachment and second an ordered logit among the attached
+respondents
+
+```{r}
+# Two stage for the main model only
+set.seed(2026)
+sims <- 1000
+
+# STEP 1: create DVs
+df_main$attached_bin <- ifelse(
+  is.na(df_main$close_level),
+  NA_integer_,
+  as.integer(df_main$close_level > 0)
+)
+
+df_attached <- df_main |>
+  filter(attached_bin == 1) |>
+  mutate(
+    close_ord_att = factor(
+      close_level,
+      levels = c(1, 2, 3),
+      labels = c("Not very close", "Somewhat close", "Very close"),
+      ordered = TRUE
+    ),
+    study_id = relevel(factor(study_id), ref = "USA_2020")
+  )
+
+df_main <- df_main |>
+  mutate(study_id = relevel(factor(study_id), ref = "USA_2020"))
+
+cat(sprintf(
+  "Stage 1 sample: %d respondents | %d country-elections\n",
+  sum(!is.na(df_main$attached_bin)),
+  length(unique(df_main$study_id[!is.na(df_main$attached_bin)]))
+))
+
+cat(sprintf(
+  "Stage 2 sample: %d attached respondents | %d country-elections\n",
+  nrow(df_attached),
+  length(unique(df_attached$study_id))
+))
+
+
+# STEP 2: estimate our 2 stages of the model
+stage1_m2 <- feglm(
+  attached_bin ~ pop_att +
+    unemployed + education + urban + income +
+    union_member + age_sc + female +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend |
+    study_id,
+  data = df_main,
+  family = binomial(link = "logit"),
+  cluster = ~study_id
+)
+
+stage2_m2 <- clm(
+  close_ord_att ~ pop_att +
+    unemployed + education + urban + income +
+    union_member + age_sc + female +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend +
+    factor(study_id),
+  data = df_attached,
+  link = "logit"
+)
+
+vcov_stage2_m2 <- vcovCL(
+  stage2_m2,
+  cluster = df_attached$study_id,
+  type = "HC1"
+)
+
+
+# STEP 3: Regression table
+two_stage_labels <- c(
+  "pop_att"      = "Populist attitudes",
+  "unemployed"   = "Unemployed",
+  "education"    = "Education (ISCED)",
+  "urban"        = "Urban/rural",
+  "income"       = "Income (quintile)",
+  "union_member" = "Union member",
+  "age_sc"       = "Age (\\textdiv 10)",
+  "female"       = "Female",
+  "lr_extreme"   = "Ideological extremity",
+  "nationalism"  = "Nationalism",
+  "immig_att"    = "Anti-immigration attitudes",
+  "pol_interest" = "Political interest",
+  "relig_attend" = "Religious attendance",
+  "Not very close|Somewhat close" = "Threshold: Not very close | Somewhat close",
+  "Somewhat close|Very close" = "Threshold: Somewhat close | Very close"
+)
+
+extra_two_stage <- data.frame(
+  term = c(
+    "Country-election fixed effects",
+    "SE type"
+  ),
+  `Stage 1: Any attachment` = c(
+    "Yes",
+    "Cluster-robust, by country-election"
+  ),
+  `Stage 2: Intensity among attached` = c(
+    "Yes",
+    "Cluster-robust, by country-election"
+  ),
+  check.names = FALSE
+)
+
+# Model summary
+modelsummary(
+  models = list(
+    "Stage 1: Any attachment" = stage1_m2,
+    "Stage 2: Intensity among attached" = stage2_m2
+  ),
+  vcov = list(
+    vcov(stage1_m2),
+    vcov_stage2_m2
+  ),
+  coef_map = two_stage_labels,
+  add_rows = extra_two_stage,
+  stars = c("*" = 0.05, "**" = 0.01, "***" = 0.001),
+  gof_map = list(
+    list("raw" = "nobs", "clean" = "N", "fmt" = 0),
+    list("raw" = "logLik", "clean" = "Log-Likelihood", "fmt" = 2),
+    list("raw" = "AIC", "clean" = "AIC", "fmt" = 2)
+  ),
+  title = "Two-Stage Robustness: Bond Formation and Bond Intensity",
+  output = "latex",
+  booktabs = TRUE,
+  escape = TRUE
+) |>
+  kableExtra::footnote(
+    general = paste0(
+      "Stage 1 estimates a binary logit for any partisan attachment versus being unattached. ",
+      "Stage 2 estimates an ordered logit among attached respondents only. ",
+      "Country-election fixed effects are included but not displayed. ",
+      "Standard errors are cluster-robust and clustered at the country-election level."
+    ),
+    general_title = "Note: ",
+    threeparttable = TRUE,
+    footnote_as_chunk = TRUE
+  )
+
+# STEP 4: Clean samples to simulate
+vars_s1 <- c(
+  "attached_bin", "pop_att", "unemployed", "education", "urban",
+  "income", "union_member", "age_sc", "female", "lr_extreme",
+  "nationalism", "immig_att", "pol_interest", "relig_attend", "study_id"
+)
+
+vars_s2 <- c(
+  "close_ord_att", "pop_att", "unemployed", "education", "urban",
+  "income", "union_member", "age_sc", "female", "lr_extreme",
+  "nationalism", "immig_att", "pol_interest", "relig_attend", "study_id"
+)
+
+df_clean_s1 <- na.omit(df_main[, vars_s1])
+df_clean_s2 <- na.omit(df_attached[, vars_s2])
+
+
+# STEP 5: Mummolo: local percentiles
+
+# Stage 1: Full sample percentiles
+df_clean_s1 <- df_clean_s1 |>
+  group_by(study_id) |>
+  mutate(
+    p10_local = quantile(pop_att, 0.10, na.rm = TRUE),
+    p25_local = quantile(pop_att, 0.25, na.rm = TRUE),
+    p75_local = quantile(pop_att, 0.75, na.rm = TRUE),
+    p90_local = quantile(pop_att, 0.90, na.rm = TRUE)
+  ) |>
+  ungroup()
+
+# Stage 2: Attached-only sample percentiles
+df_clean_s2 <- df_clean_s2 |>
+  group_by(study_id) |>
+  mutate(
+    p10_local = quantile(pop_att, 0.10, na.rm = TRUE),
+    p25_local = quantile(pop_att, 0.25, na.rm = TRUE),
+    p75_local = quantile(pop_att, 0.75, na.rm = TRUE),
+    p90_local = quantile(pop_att, 0.90, na.rm = TRUE)
+  ) |>
+  ungroup()
+
+# Counterfactuals: Shift voters to their local percentiles
+df_low_80_s1  <- df_clean_s1 |> mutate(pop_att = p10_local)
+df_high_80_s1 <- df_clean_s1 |> mutate(pop_att = p90_local)
+df_low_iqr_s1  <- df_clean_s1 |> mutate(pop_att = p25_local)
+df_high_iqr_s1 <- df_clean_s1 |> mutate(pop_att = p75_local)
+
+df_low_80_s2  <- df_clean_s2 |> mutate(pop_att = p10_local)
+df_high_80_s2 <- df_clean_s2 |> mutate(pop_att = p90_local)
+df_low_iqr_s2  <- df_clean_s2 |> mutate(pop_att = p25_local)
+df_high_iqr_s2 <- df_clean_s2 |> mutate(pop_att = p75_local)
+
+# STEP 6: FD for 1. stage
+# Binary logit
+beta_hat_s1 <- coef(stage1_m2)
+V_hat_s1 <- vcov(stage1_m2)
+sim_betas_s1 <- mvrnorm(sims, mu = beta_hat_s1, Sigma = V_hat_s1)
+
+cov_form_s1 <- ~ pop_att + unemployed + education + urban + income +
+  union_member + age_sc + female + lr_extreme + nationalism +
+  immig_att + pol_interest + relig_attend
+
+X_low_80_s1  <- model.matrix(cov_form_s1, data = df_low_80_s1)[, -1]
+X_high_80_s1 <- model.matrix(cov_form_s1, data = df_high_80_s1)[, -1]
+X_low_iqr_s1  <- model.matrix(cov_form_s1, data = df_low_iqr_s1)[, -1]
+X_high_iqr_s1 <- model.matrix(cov_form_s1, data = df_high_iqr_s1)[, -1]
+
+X_low_80_s1  <- X_low_80_s1[, names(beta_hat_s1)]
+X_high_80_s1 <- X_high_80_s1[, names(beta_hat_s1)]
+X_low_iqr_s1  <- X_low_iqr_s1[, names(beta_hat_s1)]
+X_high_iqr_s1 <- X_high_iqr_s1[, names(beta_hat_s1)]
+
+# Extract fixed-effect contribution from fitted model
+alpha_s1 <- predict(stage1_m2, newdata = df_low_80_s1, type = "link") -
+  as.vector(X_low_80_s1 %*% beta_hat_s1)
+
+fd_80_s1 <- numeric(sims)
+fd_iqr_s1 <- numeric(sims)
+
+for (i in 1:sims) {
+  eta_low_80 <- as.vector(X_low_80_s1 %*% sim_betas_s1[i, ]) + alpha_s1
+  eta_high_80 <- as.vector(X_high_80_s1 %*% sim_betas_s1[i, ]) + alpha_s1
+
+  eta_low_iqr <- as.vector(X_low_iqr_s1 %*% sim_betas_s1[i, ]) + alpha_s1
+  eta_high_iqr <- as.vector(X_high_iqr_s1 %*% sim_betas_s1[i, ]) + alpha_s1
+
+  fd_80_s1[i] <- mean(plogis(eta_high_80) - plogis(eta_low_80))
+  fd_iqr_s1[i] <- mean(plogis(eta_high_iqr) - plogis(eta_low_iqr))
+}
+
+# STEP 7: FD for 2. Stage
+# Ordered logit among attached respondents
+theta_hat_s2 <- coef(stage2_m2)
+sim_draws_s2 <- mvrnorm(sims, mu = theta_hat_s2, Sigma = vcov_stage2_m2)
+
+idx_tau_s2 <- 1:2
+idx_beta_s2 <- 3:length(theta_hat_s2)
+
+cov_form_s2 <- ~ pop_att + unemployed + education + urban + income +
+  union_member + age_sc + female + lr_extreme + nationalism +
+  immig_att + pol_interest + relig_attend + factor(study_id)
+
+X_low_80_s2  <- model.matrix(cov_form_s2, data = df_low_80_s2)[, -1]
+X_high_80_s2 <- model.matrix(cov_form_s2, data = df_high_80_s2)[, -1]
+X_low_iqr_s2  <- model.matrix(cov_form_s2, data = df_low_iqr_s2)[, -1]
+X_high_iqr_s2 <- model.matrix(cov_form_s2, data = df_high_iqr_s2)[, -1]
+
+beta_names_s2 <- names(theta_hat_s2)[idx_beta_s2]
+
+X_low_80_s2  <- X_low_80_s2[, beta_names_s2]
+X_high_80_s2 <- X_high_80_s2[, beta_names_s2]
+X_low_iqr_s2  <- X_low_iqr_s2[, beta_names_s2]
+X_high_iqr_s2 <- X_high_iqr_s2[, beta_names_s2]
+
+fd_80_c1 <- numeric(sims)
+fd_80_c2 <- numeric(sims)
+fd_80_c3 <- numeric(sims)
+
+fd_iqr_c1 <- numeric(sims)
+fd_iqr_c2 <- numeric(sims)
+fd_iqr_c3 <- numeric(sims)
+
+for (i in 1:sims) {
+  tau <- sim_draws_s2[i, idx_tau_s2]
+  beta <- sim_draws_s2[i, idx_beta_s2]
+
+  eta_low_80 <- as.vector(X_low_80_s2 %*% beta)
+  eta_high_80 <- as.vector(X_high_80_s2 %*% beta)
+
+  eta_low_iqr <- as.vector(X_low_iqr_s2 %*% beta)
+  eta_high_iqr <- as.vector(X_high_iqr_s2 %*% beta)
+
+  p1_low_80 <- plogis(tau[1] - eta_low_80)
+  p2_low_80 <- plogis(tau[2] - eta_low_80) - p1_low_80
+  p3_low_80 <- 1 - plogis(tau[2] - eta_low_80)
+
+  p1_high_80 <- plogis(tau[1] - eta_high_80)
+  p2_high_80 <- plogis(tau[2] - eta_high_80) - p1_high_80
+  p3_high_80 <- 1 - plogis(tau[2] - eta_high_80)
+
+  p1_low_iqr <- plogis(tau[1] - eta_low_iqr)
+  p2_low_iqr <- plogis(tau[2] - eta_low_iqr) - p1_low_iqr
+  p3_low_iqr <- 1 - plogis(tau[2] - eta_low_iqr)
+
+  p1_high_iqr <- plogis(tau[1] - eta_high_iqr)
+  p2_high_iqr <- plogis(tau[2] - eta_high_iqr) - p1_high_iqr
+  p3_high_iqr <- 1 - plogis(tau[2] - eta_high_iqr)
+
+  fd_80_c1[i] <- mean(p1_high_80 - p1_low_80)
+  fd_80_c2[i] <- mean(p2_high_80 - p2_low_80)
+  fd_80_c3[i] <- mean(p3_high_80 - p3_low_80)
+
+  fd_iqr_c1[i] <- mean(p1_high_iqr - p1_low_iqr)
+  fd_iqr_c2[i] <- mean(p2_high_iqr - p2_low_iqr)
+  fd_iqr_c3[i] <- mean(p3_high_iqr - p3_low_iqr)
+}
+
+
+# STEP 8: Summarize the FD
+two_stage_fd <- data.frame(
+  Stage = c(
+    rep("Stage 1: Any attachment", 2),
+    rep("Stage 2: Attachment intensity", 6)
+  ),
+  Category = c(
+    "Any attachment", "Any attachment",
+    rep(c("Not very close", "Somewhat close", "Very close"), 2)
+  ),
+  Shift = c(
+    "10th to 90th Percentile",
+    "25th to 75th Percentile",
+    rep("10th to 90th Percentile", 3),
+    rep("25th to 75th Percentile", 3)
+  ),
+  Estimate = c(
+    mean(fd_80_s1), mean(fd_iqr_s1),
+    mean(fd_80_c1), mean(fd_80_c2), mean(fd_80_c3),
+    mean(fd_iqr_c1), mean(fd_iqr_c2), mean(fd_iqr_c3)
+  ),
+  Conf_Low = c(
+    quantile(fd_80_s1, 0.025), quantile(fd_iqr_s1, 0.025),
+    quantile(fd_80_c1, 0.025), quantile(fd_80_c2, 0.025), quantile(fd_80_c3, 0.025),
+    quantile(fd_iqr_c1, 0.025), quantile(fd_iqr_c2, 0.025), quantile(fd_iqr_c3, 0.025)
+  ),
+  Conf_High = c(
+    quantile(fd_80_s1, 0.975), quantile(fd_iqr_s1, 0.975),
+    quantile(fd_80_c1, 0.975), quantile(fd_80_c2, 0.975), quantile(fd_80_c3, 0.975),
+    quantile(fd_iqr_c1, 0.975), quantile(fd_iqr_c2, 0.975), quantile(fd_iqr_c3, 0.975)
+  )
+)
+
+print(two_stage_fd)
+
+# STEP 9: Plotting
+# 1. Rebuild 'Stage' 
+two_stage_fd <- two_stage_fd |>
+  mutate(
+    Stage = ifelse(grepl("Any", Category, ignore.case = TRUE), 
+                   "Logit: Any attachment", 
+                   "Ordered Logit: Attachment intensity"),
+    Stage = factor(
+      Stage,
+      levels = c("Logit: Any attachment", "Ordered Logit: Attachment intensity")
+    ),
+    Shift = factor(
+      Shift,
+      levels = c("10th to 90th Percentile", "25th to 75th Percentile")
+    ),
+    Category = factor(
+      Category,
+      levels = rev(c("Any attachment", "Not very close", "Somewhat close", "Very close"))
+    )
+  )
+
+# 2. Building the plot
+p_two_stage_fd <- ggplot(two_stage_fd, aes(x = Estimate, y = Category, color = Shift)) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey55") +
+  
+  geom_pointrange(
+    aes(xmin = Conf_Low, xmax = Conf_High),
+    position = position_dodge(width = 0.5),
+    size = 0.8,       
+    linewidth = 1.3   
+  ) +
+  
+  facet_wrap(~ Stage, scales = "free_y", ncol = 2) +
+  
+  scale_x_continuous(labels = scales::label_number(scale = 100, accuracy = 1)) +
+  scale_color_manual(
+    values = c(
+      "10th to 90th Percentile" = "black",
+      "25th to 75th Percentile" = "grey60"
+    )
+  ) +
+  labs(
+    x = "Change in predicted probabilities (Percentage Points)",
+    y = NULL,
+    color = NULL
+  ) +
+  
+  # increese base_size 
+  theme_bw(base_family = "serif", base_size = 15) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    
+    # 3.Text elements for visual
+    strip.background = element_rect(fill = "grey95", color = "black"),
+    strip.text = element_text(face = "bold", size = 14),            
+    axis.text.x = element_text(size = 13, color = "black"),         
+    axis.text.y = element_text(size = 13, color = "black"),         
+    axis.title.x = element_text(size = 15, margin = margin(t = 10)), # X-axis title
+    legend.text = element_text(size = 13)                            # Legend text
+  )
+
+print(p_two_stage_fd)
+
+# 4. Saving
+ggsave(
+  "figure_two_stage_first_differences.pdf",
+  plot = p_two_stage_fd,
+  width = 10,    
+  height = 6,   
+  dpi = 300
+)
+```
+
+## Alternative operationalization of the populist scale
+
+### Table: CFA Wuttke scale
+
+In the data cleaning chunk, derived the three items that we used to
+measure populist attitudes. Normally, Wuttke scale implies retaining all
+items, averaging across dimensions, and then taking the minimum score as
+the final measure. Our Wuttke scale is partially inductive in the sense
+that now we take the minimum across dimensions, but for the items
+Stefanelli derived from CFA. We run the three models this time with this
+new scale.
+
+```{r}
+# Model 1
+m1_w <- clm(
+  close_ord ~ pop_att_wuttke +
+    unemployed +income + union_member + education + urban + age_sc + female + relig_attend +
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+# Model 2
+m2_w <- clm(
+  close_ord ~ pop_att_wuttke +
+    unemployed + education + urban + income +
+    union_member + age_sc + female +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend +
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+# Model 3
+m3_w <- clm(
+  close_ord ~ pop_att_wuttke +
+    unemployed + education + urban + income +
+    union_member + age_sc + female +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend +
+   dem_sat + ext_efficacy + econ_eval + 
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+
+
+vcov_m1_w <- vcovCL(m1_w, cluster = df_main$study_id, type = "HC1")
+vcov_m2_w <- vcovCL(m2_w, cluster = df_main$study_id, type = "HC1")
+vcov_m3_w <- vcovCL(m3_w, cluster = df_main$study_id, type = "HC1")
+
+
+
+# STEP 1: Recalc extra stats R2 AIC LogLik for Wuttke
+
+# Fit an intercept-only null model to get baseline log-likelihood for R2
+m_null <- clm(close_ord ~ 1, data = df_main, link = "logit")
+loglik_null <- as.numeric(logLik(m_null))
+
+# Calculate R2 for each of the new Wuttke models
+mcf_m1_w  <- 1 - (as.numeric(logLik(m1_w)) / loglik_null)
+mcf_m2_w  <- 1 - (as.numeric(logLik(m2_w)) / loglik_null)
+mcf_m3_w  <- 1 - (as.numeric(logLik(m3_w)) / loglik_null)
+
+# Build the new extra stats matrix so the bottom rows match the new models
+extra_stats_w <- data.frame(
+  term        = c("Country-Election Fixed Effects", "Log-Likelihood", "AIC", "McFadden's Pseudo-$R^2$"),
+  `M1`        = c("Yes", round(as.numeric(logLik(m1_w)), 2), round(AIC(m1_w), 2), round(mcf_m1_w, 3)),
+  `Main (M2)` = c("Yes", round(as.numeric(logLik(m2_w)), 2), round(AIC(m2_w), 2), round(mcf_m2_w, 3)),
+  `M3`        = c("Yes", round(as.numeric(logLik(m3_w)), 2), round(AIC(m3_w), 2), round(mcf_m3_w, 3)),
+  check.names = FALSE
+)
+
+# STEP 2: REPRODUCE THE LaTeX TABLE WITH THREE COLUMNS
+options(modelsummary_factory_latex = "kableExtra")
+options(modelsummary_format_numeric_latex = "plain")
+
+# Map the thresholds and the variables 
+coef_labels_w <- c(
+  "pop_att_wuttke" = "Populist attitudes (Wuttke scale)",
+  "unemployed"     = "Unemployed",
+  "education"      = "Education (ISCED)",
+  "urban"          = "Urban/rural",
+  "income"         = "Income (quintile)",
+  "union_member"   = "Union member",
+  "age_sc"         = "Age (\\textdiv 10)",
+  "female"         = "Female",
+  "relig_attend"   = "Religious attendance",
+  
+  "lr_extreme"     = "Ideological extremity",
+  "nationalism"    = "Nationalism",
+  "immig_att"      = "Anti-immigration attitudes",
+  "pol_interest"   = "Political interest",
+  
+  "dem_sat"        = "Satisfaction with democracy",
+  "ext_efficacy"   = "External political efficacy",
+  "econ_eval"      = "Economic evaluation",
+  "0|1"            = "Threshold: Unattached | Not very close ($\\tau_1$)",
+  "1|2"            = "Threshold: Not very close | Somewhat close ($\\tau_2$)",
+  "2|3"            = "Threshold: Somewhat close | Very close ($\\tau_3$)"
+)
+
+note_text_w <- "The table displays coefficients from three ordered logit regression models. Standard errors are reported in parenthesis and clustered at the country-election level. Fixed effects are included but not displayed. Models 2 and 3 have 31 clusters, while El Salvador (2019) is excluded from Model 3 due to missingness in the external efficacy variable. * p < 0.05, ** p < 0.01, *** p < 0.001."
+
+# Generate the table
+modelsummary(
+  models    = list("M1" = m1_w, "Main (M2)" = m2_w, "M3" = m3_w),
+  vcov      = list(vcov_m1_w, vcov_m2_w, vcov_m3_w),
+  add_rows  = extra_stats_w,
+  coef_map  = coef_labels_w,
+  stars     = c("*" = 0.05, "**" = 0.01, "***" = 0.001),
+  gof_map   = list(list("raw" = "nobs", "clean" = "N", "fmt" = 0)),
+  title     = "Ordered Logit Models: Populist Attitudes (Wuttke Scale) and Party Closeness",
+  output    = "latex",
+  booktabs  = TRUE,
+  escape    = FALSE
+) |> 
+  kableExtra::footnote(
+    general = note_text_w,
+    general_title = "Note: ",
+    threeparttable = TRUE,
+    footnote_as_chunk = TRUE
+  )
+```
+
+### Table: Akkerman scale
+
+Akkerman scale is developed by Akkerman and Castanho da Silva. We
+derived the measure earlier.
+
+```{r}
+# Model 1
+m1_akk <- clm(
+  close_ord ~ pop_att_akk+
+    unemployed +income + union_member + education + urban + age_sc + female + relig_attend +
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+# Model 2
+m2_akk <- clm(
+  close_ord ~ pop_att_akk +
+    unemployed + education + urban + income +
+    union_member + age_sc + female +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend +
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+# Model 3
+m3_akk <- clm(
+  close_ord ~ pop_att_akk +
+    unemployed + education + urban + income +
+    union_member + age_sc + female +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend +
+   dem_sat + ext_efficacy + econ_eval + 
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+
+
+vcov_m1_akk <- vcovCL(m1_akk, cluster = df_main$study_id, type = "HC1")
+vcov_m2_akk <- vcovCL(m2_akk, cluster = df_main$study_id, type = "HC1")
+vcov_m3_akk <- vcovCL(m3_akk, cluster = df_main$study_id, type = "HC1")
+
+
+# STEP 1: calculate extra stats like for Wukke also for Akkerman 
+
+# Build the extra stats matrix
+extra_stats_akk <- data.frame(
+  term        = c("Country-Election Fixed Effects", "Log-Likelihood", "AIC"),
+  `M1`        = c("Yes", round(as.numeric(logLik(m1_akk)), 2), round(AIC(m1_akk), 2)),
+  `Main (M2)` = c("Yes", round(as.numeric(logLik(m2_akk)), 2), round(AIC(m2_akk), 2)),
+  `M3`        = c("Yes", round(as.numeric(logLik(m3_akk)), 2), round(AIC(m3_akk), 2)),
+  check.names = FALSE
+)
+
+# STEP 2: Latex table
+options(modelsummary_factory_latex = "kableExtra")
+options(modelsummary_format_numeric_latex = "plain")
+
+# Map the thresholds and the variables 
+coef_labels_akk <- c(
+  "pop_att_akk"    = "Populist attitudes (Akkerman scale)",
+  "unemployed"     = "Unemployed",
+  "education"      = "Education (ISCED)",
+  "urban"          = "Urban/rural",
+  "income"         = "Income (quintile)",
+  "union_member"   = "Union member",
+  "age_sc"         = "Age (\\textdiv 10)",
+  "female"         = "Female",
+  "relig_attend"   = "Religious attendance",
+  
+  "lr_extreme"     = "Ideological extremity",
+  "nationalism"    = "Nationalism",
+  "immig_att"      = "Anti-immigration attitudes",
+  "pol_interest"   = "Political interest",
+  
+  "dem_sat"        = "Satisfaction with democracy",
+  "ext_efficacy"   = "External political efficacy",
+  "econ_eval"      = "Economic evaluation",
+  "0|1"            = "Threshold: Unattached | Not very close ($\\tau_1$)",
+  "1|2"            = "Threshold: Not very close | Somewhat close ($\\tau_2$)",
+  "2|3"            = "Threshold: Somewhat close | Very close ($\\tau_3$)"
+)
+
+note_text_akk <- "The table displays coefficients from three ordered logit regression models. Standard errors are reported in parenthesis and clustered at the country-election level. Fixed effects are included but not displayed. Models 2 and 3 have 31 clusters, while El Salvador (2019) is excluded from Model 3 due to missingness in the external efficacy variable. * p < 0.05, ** p < 0.01, *** p < 0.001."
+
+# Generate the final table
+modelsummary(
+  models    = list("M1" = m1_akk, "Main (M2)" = m2_akk, "M3" = m3_akk),
+  vcov      = list(vcov_m1_akk, vcov_m2_akk, vcov_m3_akk),
+  add_rows  = extra_stats_akk,
+  coef_map  = coef_labels_akk,
+  stars     = c("*" = 0.05, "**" = 0.01, "***" = 0.001),
+  gof_map   = list(list("raw" = "nobs", "clean" = "N", "fmt" = 0)),
+  title     = "Ordered Logit Models: Populist Attitudes (Akkerman Scale) and Party Closeness",
+  output    = "latex",
+  booktabs  = TRUE,
+  escape    = TRUE
+) |> 
+  kableExtra::footnote(
+    general = note_text_akk,
+    general_title = "Note: ",
+    threeparttable = TRUE,
+    footnote_as_chunk = TRUE
+  )
+```
+
+## Country slopes for populist supply
+
+We get country slopes with fixed effects interactions. Ordered logit
+with pop_att x country-election fixed effects.
+
+```{r}
+# Cases covered by Populistree supply classification
+europe_supply_cases <- c(
+  "AUT_2017",
+  "BELF2019", "BELW2019",
+  "CHE_2019",
+  "CZE_2017", "CZE_2021",
+  "DEU_2017", "DEU_2021",
+  "DNK_2019",
+  "FIN_2019",
+  "FRA_2017",
+  "GRC_2019",
+  "HUN_2018",
+  "ISL_2016", "ISL_2017",
+  "LTU_2020",
+  "NLD_2021",
+  "POL_2019",
+  "PRT_2019",
+  "ROU_2016",
+  "SVK_2020"
+)
+
+# Dual left-right populist supply according to Populistree
+dual_populist_cases_tree <- c(
+  "FRA_2017",
+  "GRC_2019",
+  "ROU_2016",
+  "SVK_2020"
+)
+
+# Prepare data
+df_fe_slopes <- df_main |>
+  mutate(
+    study_id = droplevels(factor(study_id))
+  ) |>
+  filter(
+    complete.cases(
+      close_ord, pop_att, unemployed, education, urban, income,
+      union_member, age_sc, female, lr_extreme, nationalism,
+      immig_att, pol_interest, relig_attend, study_id
+    )
+  )
+
+# Set reference category, we use USA 2020 again for simplicity
+df_fe_slopes$study_id <- relevel(df_fe_slopes$study_id, ref = "USA_2020")
+
+# Estimate ordered logit with country-election-specific pop_att slopes
+m_fe_country_slopes <- clm(
+  close_ord ~ pop_att * study_id +
+    unemployed + education + urban + income + union_member +
+    age_sc + female + lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend,
+  data = df_fe_slopes,
+  link = "logit"
+)
+
+summary(m_fe_country_slopes)
+
+# Cluster-robust variance-covariance matrix
+vcov_fe_country_slopes <- vcovCL(
+  m_fe_country_slopes,
+  cluster = df_fe_slopes$study_id,
+  type = "HC1"
+)
+
+# Recover country-election-specific slopes and confidence intervals
+b <- coef(m_fe_country_slopes)
+V <- vcov_fe_country_slopes
+
+studies <- levels(df_fe_slopes$study_id)
+
+country_slopes_fe <- lapply(studies, function(s) {
+
+  if (s == "USA_2020") {
+
+    slope <- b["pop_att"]
+    se <- sqrt(V["pop_att", "pop_att"])
+
+  } else {
+
+    int_name_1 <- paste0("pop_att:study_id", s)
+    int_name_2 <- paste0("study_id", s, ":pop_att")
+
+    int_name <- ifelse(
+      int_name_1 %in% names(b),
+      int_name_1,
+      int_name_2
+    )
+
+    slope <- b["pop_att"] + b[int_name]
+
+    se <- sqrt(
+      V["pop_att", "pop_att"] +
+        V[int_name, int_name] +
+        2 * V["pop_att", int_name]
+    )
+  }
+
+  data.frame(
+    study_id = s,
+    estimate = slope,
+    se = se
+  )
+}) |>
+  bind_rows() |>
+  mutate(
+    lo = estimate - 1.96 * se,
+    hi = estimate + 1.96 * se,
+    country_label = coalesce(country_names[as.character(study_id)], as.character(study_id)),
+    supply_status = case_when(
+      study_id %in% dual_populist_cases_tree ~ "Dual populist supply",
+      study_id %in% europe_supply_cases ~ "No dual populist supply",
+      TRUE ~ "Supply unknown"
+    ),
+    supply_status = factor(
+      supply_status,
+      levels = c(
+        "Dual populist supply",
+        "No dual populist supply",
+        "Supply unknown"
+      )
+    )
+  ) |>
+  arrange(estimate)
+
+print(country_slopes_fe)
+
+# Plot country-election slopes with 95% CIs
+p_country_slopes_fe <- ggplot(
+  country_slopes_fe,
+  aes(
+    x = estimate,
+    y = reorder(country_label, estimate),
+    colour = supply_status
+  )
+) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(
+    aes(xmin = lo, xmax = hi),
+    height = 0.15,
+    linewidth = 0.45,
+    alpha = 0.85
+  ) +
+  geom_point(size = 2.2) +
+  scale_colour_manual(
+    values = c(
+      "Dual populist supply" = "#d73027",
+      "No dual populist supply" = "grey25",
+      "Supply unknown" = "grey75"
+    )
+  ) +
+  labs(
+    
+    x = "Ordered logit coefficient on populist attitudes",
+    y = NULL,
+    colour = NULL
+  ) +
+  theme_minimal(base_family = "serif") +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank()
+  )
+
+print(p_country_slopes_fe)
+
+ggsave(
+  "figure_country_slopes_fe_interaction.pdf",
+  plot = p_country_slopes_fe,
+  width = 8,
+  height = 10
+)
+
+
+# Regression Table
+# Ordered logit with pop_att x country-election fixed effects
+omit_country_terms <- paste(
+  c(
+    "^study_id",
+    "^pop_att:study_id",
+    "^study_id.*:pop_att"
+  ),
+  collapse = "|"
+)
+
+extra_rows_fe_interaction <- data.frame(
+  term = c(
+    "Country-election fixed effects",
+    "Populist attitudes x country-election fixed effects",
+    "Country-election-specific slopes reported",
+    "SE type",
+    "N country-elections",
+    "N respondents"
+  ),
+  `DV: Partisan Attachment` = c(
+    "Yes",
+    "Yes",
+    "Figure/Table N",
+    "Clustered by country-election",
+    length(unique(df_fe_slopes$study_id)),
+    nrow(df_fe_slopes)
+  ),
+  check.names = FALSE
+)
+
+modelsummary(
+  models = list(
+    "DV: Partisan Attachment" = m_fe_country_slopes
+  ),
+  vcov = list(vcov_fe_country_slopes),
+  coef_omit = omit_country_terms,
+  coef_map = c(
+    "pop_att" = "Populist attitudes",
+
+    "unemployed" = "Unemployed",
+    "education" = "Education",
+    "urban" = "Urban/rural",
+    "income" = "Income",
+    "union_member" = "Union member",
+    "age_sc" = "Age",
+    "female" = "Female",
+    "lr_extreme" = "Left-right extremism",
+    "nationalism" = "Nationalism",
+    "immig_att" = "Anti-immigration attitudes",
+    "pol_interest" = "Political interest",
+    "relig_attend" = "Religious attendance",
+
+    "0|1" = "Threshold: Unattached | Not very close",
+    "1|2" = "Threshold: Not very close | Somewhat close",
+    "2|3" = "Threshold: Somewhat close | Very close"
+  ),
+  add_rows = extra_rows_fe_interaction,
+  stars = c("*" = 0.05, "**" = 0.01, "***" = 0.001),
+  gof_map = list(
+    list("raw" = "nobs", "clean" = "N", "fmt" = 0),
+    list("raw" = "logLik", "clean" = "Log-Likelihood", "fmt" = 2),
+    list("raw" = "AIC", "clean" = "AIC", "fmt" = 2)
+  ),
+  title = "Country-Election-Specific Slopes: Ordered Logit with Fixed-Effect Interactions",
+  output = "latex",
+  booktabs = TRUE,
+  escape = FALSE
+)
+```
+
+## Leave one out test: are there influential countries leading our pooled results ?
+
+We are essentially asking: are our results on the aggregate level driven
+by a single country. Therefore we run the model as often as we have
+election-countries leaving out one every time
+
+```{r}
+# Leave one out analysis
+# df_main is already the cleaned estimation sample.
+studies  <- unique(df_main$study_id)
+study_ns <- table(df_main$study_id)
+
+loo_results <- list()
+
+# running all the leave out models
+for (s in studies) {
+
+  # Drop one country-election at a time
+  df_loo <- df_main[df_main$study_id != s, ]
+
+  # Keep USA_2020 as the reference unless USA_2020 itself is dropped.
+  ref_study <- ifelse(s == "USA_2020", "DEU_2021", "USA_2020")
+  df_loo$study_id <- relevel(factor(df_loo$study_id), ref = ref_study)
+
+  fit_loo <- tryCatch(
+    clm(
+      close_ord ~ pop_att +
+        unemployed + education + urban + income +
+        union_member + age_sc + female +
+        lr_extreme + nationalism + immig_att +
+        pol_interest + relig_attend +
+        factor(study_id),
+      data = df_loo,
+      link = "logit"
+    ),
+    error = function(e) NULL
+  )
+
+  if (is.null(fit_loo)) {
+    cat(sprintf("Model failed when dropping %s\n", s))
+    next
+  }
+
+  vcov_loo <- tryCatch(
+    vcovCL(
+      fit_loo,
+      cluster = df_loo$study_id,
+      type = "HC1"
+    ),
+    error = function(e) NULL
+  )
+
+  if (is.null(vcov_loo)) {
+    cat(sprintf("Clustered vcov failed when dropping %s\n", s))
+    next
+  }
+
+  coef_val <- coef(fit_loo)["pop_att"]
+  se_val <- sqrt(diag(vcov_loo))["pop_att"]
+
+  loo_results[[as.character(s)]] <- data.frame(
+    dropped = as.character(s),
+    n_dropped = as.integer(study_ns[s]),
+    estimate = coef_val,
+    se = se_val,
+    lo = coef_val - 1.96 * se_val,
+    hi = coef_val + 1.96 * se_val
+  )
+
+  cat(sprintf(
+    "Dropped %s (n=%d): beta=%.3f, SE=%.3f\n",
+    s, study_ns[s], coef_val, se_val
+  ))
+}
+
+# LOO Plot
+loo_df <- bind_rows(loo_results)
+
+m2_loo_reference <- clm(
+  close_ord ~ pop_att +
+    unemployed + education + urban + income +
+    union_member + age_sc + female +
+    lr_extreme + nationalism + immig_att +
+    pol_interest + relig_attend +
+    factor(study_id),
+  data = df_main,
+  link = "logit"
+)
+
+vcov_m2_loo_reference <- vcovCL(
+  m2_loo_reference,
+  cluster = df_main$study_id,
+  type = "HC1"
+)
+
+full_est <- coef(m2_loo_reference)["pop_att"]
+full_se <- sqrt(diag(vcov_m2_loo_reference))["pop_att"]
+
+cat(sprintf(
+  "\nFull-sample estimate: %.3f, SE=%.3f\n",
+  full_est, full_se
+))
+
+loo_df <- loo_df |>
+  arrange(estimate) |>
+  mutate(
+    label = paste0(dropped, " (n=", n_dropped, ")"),
+    label = factor(label, levels = label),
+    sig = ifelse(lo > 0 | hi < 0, "Significant", "Not significant")
+  )
+
+# The plot labels
+country_names <- c(
+  "ALB_2017" = "Albania, 2017",
+  "AUT_2017" = "Austria, 2017",
+  "BELF2019" = "Belgium (Flanders), 2019",
+  "BELW2019" = "Belgium (Wallonia), 2019",
+  "BRA_2018" = "Brazil, 2018",
+  "CAN_2019" = "Canada, 2019",
+  "CHE_2019" = "Switzerland, 2019",
+  "CZE_2017" = "Czech Republic, 2017",
+  "CZE_2021" = "Czech Republic, 2021",
+  "DEU_2017" = "Germany, 2017",
+  "DEU_2021" = "Germany, 2021",
+  "DNK_2019" = "Denmark, 2019",
+  "FIN_2019" = "Finland, 2019",
+  "FRA_2017" = "France, 2017",
+  "GRC_2019" = "Greece, 2019",
+  "HUN_2018" = "Hungary, 2018",
+  "ISL_2016" = "Iceland, 2016",
+  "ISL_2017" = "Iceland, 2017",
+  "LTU_2020" = "Lithuania, 2020",
+  "MEX_2018" = "Mexico, 2018",
+  "MNE_2016" = "Montenegro, 2016",
+  "NLD_2021" = "Netherlands, 2021",
+  "NZL_2017" = "New Zealand, 2017",
+  "NZL_2020" = "New Zealand, 2020",
+  "POL_2019" = "Poland, 2019",
+  "PRT_2019" = "Portugal, 2019",
+  "ROU_2016" = "Romania, 2016",
+  "SLV_2019" = "El Salvador, 2019",
+  "SVK_2020" = "Slovakia, 2020",
+  "USA_2016" = "United States, 2016",
+  "USA_2020" = "United States, 2020"
+)
+  
+# Rebuild labels using country election nams
+loo_df <- loo_df |>
+  mutate(
+    country_label = unname(country_names[as.character(dropped)]),
+    country_label = ifelse(
+      is.na(country_label),
+      as.character(dropped),
+      country_label
+    ),
+    label = paste0(country_label, " (n=", n_dropped, ")")
+  ) |>
+  arrange(estimate) |>
+  mutate(
+    label = factor(label, levels = label)
+  )
+# LEAVE-ONE-OUT PLOT
+p_loo <- ggplot(
+  loo_df,
+  aes(x = estimate, y = label)
+) +
+  geom_vline(
+    xintercept = full_est,
+    colour = "steelblue",
+    linetype = "dashed",
+    linewidth = 0.7
+  ) +
+  geom_vline(
+    xintercept = 0,
+    colour = "black",
+    linetype = "dotted",
+    linewidth = 0.5
+  ) +
+  geom_pointrange(
+    aes(xmin = lo, xmax = hi),
+    colour = "black",
+    size = 0.45,
+    linewidth = 0.65
+  ) +
+  labs(
+    x = "Ordered logit coefficient on populist attitudes",
+    y = "Dropped country-election"
+  ) +
+  theme_minimal(base_family = "serif") +
+  theme(
+    panel.grid.minor = element_blank(),
+    axis.text.y = element_text(size = 7)
+  )
+
+print(p_loo)
+
+# Save as pfd again
+ggsave(
+  "figure_leave_one_out_pop_att.pdf",
+  plot = p_loo,
+  width = 7,
+  height = 8,
+  dpi = 300
+)
+```
+
+# Comparing coefficients
+
+We want to estimate how big the effect of populist attitudes is compared
+to other variables. For this we will use Gelman Standardization.
+
+```{r}
+# STEP 1: Standardize: divide continuous variables by 2 SD (Gelman 2008)
+# Binary variables (unemployed, union_member, female) unchanged
+df_std <- df_main
+continuous_vars <- c("pop_att", "age_sc", "income", "pol_interest",
+                     "lr_extreme", "nationalism", "immig_att",
+                     "relig_attend", "education", "urban")
+
+for (v in continuous_vars) {
+  df_std[[paste0(v, "_z")]] <- df_std[[v]] / (2 * sd(df_std[[v]], na.rm = TRUE))
+}
+
+df_std$study_id <- relevel(factor(df_std$study_id), ref = "USA_2020")
+
+# STEP 2: Refit our model with the standarized variables
+m2_std <- clm(
+  close_ord ~ pop_att_z + unemployed + education_z + urban_z +
+    income_z + union_member + age_sc_z + female +
+    lr_extreme_z + nationalism_z + immig_att_z +
+    pol_interest_z + relig_attend_z +
+    factor(study_id),
+  data = df_std,
+  link = "logit"
+)
+
+vcov_std <- vcovCL(m2_std, cluster = df_std$study_id, type = "HC1")
+
+# Print
+modelsummary(
+  m2_std,
+  coef_map = c(
+    "pop_att_z"      = "Populist Attitudes",
+    "pol_interest_z" = "Political Interest",
+    "lr_extreme_z"   = "Ideological Extremity",
+    "age_sc_z"       = "Age",
+    "relig_attend_z" = "Religious Attendance",
+    "nationalism_z"  = "Nationalism",
+    "income_z"       = "Income",
+    "unemployed"     = "Unemployed",
+    "union_member"   = "Union Member",
+    "female"         = "Female",
+    "immig_att_z"    = "Anti-Immigration",
+    "education_z"    = "Education",
+    "urban_z"        = "Urban"
+  ),
+  vcov     = vcov_std,
+  stars    = c("*" = .1, "**" = .05, "***" = .01),
+  gof_omit = "AIC|BIC|RMSE|Log|Num",
+  output   = "latex"
+)
+
+# STEP 3: Simualte differences
+set.seed(2026)
+n_sims <- 1000
+
+theta_std <- coef(m2_std)
+
+vcov_std <- vcovCL(
+  m2_std,
+  cluster = df_std$study_id,
+  type = "HC1"
+)
+
+# Important: mvrnorm uses column positions, not coefficient names.
+# This guarantees that the covariance matrix is aligned with theta_std.
+vcov_std <- vcov_std[names(theta_std), names(theta_std)]
+
+sim_std <- mvrnorm(
+  n = n_sims,
+  mu = theta_std,
+  Sigma = vcov_std
+)
+
+# Give the simulated coefficient matrix proper column names.
+colnames(sim_std) <- names(theta_std)
+
+subst_vars <- c(
+  "pop_att_z", "pol_interest_z", "lr_extreme_z",
+  "age_sc_z", "relig_attend_z", "nationalism_z",
+  "income_z", "unemployed", "union_member",
+  "female", "immig_att_z", "education_z", "urban_z"
+)
+
+nice_labels <- c(
+  pop_att_z      = "Populist attitudes",
+  pol_interest_z = "Political interest",
+  lr_extreme_z   = "Ideological extremity",
+  age_sc_z       = "Age",
+  relig_attend_z = "Religious attendance",
+  nationalism_z  = "Nationalism",
+  income_z       = "Income",
+  unemployed     = "Unemployed",
+  union_member   = "Union member",
+  female         = "Female",
+  immig_att_z    = "Anti-immigration attitudes",
+  education_z    = "Education",
+  urban_z        = "Urban/rural"
+)
+
+diff_results <- list()
+
+for (var in setdiff(subst_vars, "pop_att_z")) {
+
+  # Quantity of interest:
+  # positive = populist attitudes have the larger absolute coefficient
+  # negative = comparison variable has the larger absolute coefficient
+  diff_draws <- abs(sim_std[, "pop_att_z"]) - abs(sim_std[, var])
+
+  diff_results[[var]] <- data.frame(
+    comparison = nice_labels[var],
+    est = mean(diff_draws),
+    lo = quantile(diff_draws, 0.025),
+    hi = quantile(diff_draws, 0.975),
+    sig = !(0 >= quantile(diff_draws, 0.025) &
+            0 <= quantile(diff_draws, 0.975))
+  )
+}
+
+df_diff <- bind_rows(diff_results) |>
+  mutate(
+    comparison = factor(
+      comparison,
+      levels = comparison[order(est, decreasing = TRUE)]
+    )
+  )
+
+print(df_diff)
+
+# Plot differences in absolute coefficient values
+p_diff <- ggplot(
+  df_diff,
+  aes(
+    x = est,
+    y = comparison,
+    xmin = lo,
+    xmax = hi
+  )
+) +
+  geom_vline(
+    xintercept = 0,
+    linetype = "dashed",
+    color = "grey45",
+    linewidth = 0.4
+  ) +
+  geom_pointrange(
+    linewidth = 0.6,
+    size = 0.45,
+    color = "black"
+  ) +
+  labs(
+    x = "|Coefficient for populist attitudes| - |coefficient for comparison variable|",
+    y = NULL
+  ) +
+  theme_bw(base_size = 11) +
+  theme(
+    text = element_text(family = "serif"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    axis.text = element_text(size = 9, family = "serif"),
+    axis.title.x = element_text(size = 10, family = "serif")
+  )
+
+print(p_diff)
+
+# save as pdf
+ggsave(
+  "figure_coef_diff.pdf",
+  plot = p_diff,
+  width = 7,
+  height = 5,
+  dpi = 300
+)
+```
+
+## Multinomial Logit
+
+### First Differences from the Multinomial
+
+The multinomial exponentiates our linear predictors and divide by their
+sum to retrieve probabilities. Some of our linear predictors, when
+exponentiated, therefore they become incredibly large. R inteprets them
+as infinity, it sees infinity/infinity and the simulation breaks. To
+prevent this from happening, we subtract the same number (i.e., the row
+maximum) from every max(eta) before exponentiation. This does not change
+the probabilities and it prevents predictors from becoming infinity.
+
+```{r}
+# Multinomial Logit
+
+# 1. Create a nominal version of our DV
+df_main$close_nom <- factor(df_main$close_ord, ordered = FALSE)
+
+# 2. Keep only the variables 
+vars_to_keep <- c("close_nom", "pop_att", "unemployed", "education", "urban",
+                  "income", "union_member", "age_sc", "female", "lr_extreme",
+                  "nationalism", "immig_att", "pol_interest", "relig_attend", "study_id")
+
+df_clean <- na.omit(df_main[, vars_to_keep])
+
+# Set reference categories
+df_clean$close_nom <- relevel(df_clean$close_nom, ref = "Unattached")
+df_clean$study_id  <- relevel(factor(df_clean$study_id), ref = "USA_2020") 
+
+# 3. Unattached as ref
+df_clean$close_nom <- relevel(df_clean$close_nom, ref = "Unattached")
+
+# 4. Format 
+df_idx <- dfidx(df_clean, choice = "close_nom", shape = "wide")
+
+# 5. Fitting the model
+m2_multi <- mlogit(
+  close_nom ~ 0 | pop_att + unemployed + education + urban + income +
+    union_member + age_sc + female + lr_extreme + nationalism +
+    immig_att + pol_interest + relig_attend + factor(study_id),
+  data = df_idx,
+  reflevel = "Unattached"
+)
+
+# 6. Calculate the clustered covariance matrix
+vcov_clustered <- vcovCL(m2_multi, cluster = df_clean$study_id)
+
+
+# PART 2: REGRESSION TABLE GENERATION
+extra_stats_m2_multi <- data.frame(
+  term = c(
+    "N (Voters)",
+    "Baseline category",
+    "Country-election fixed effects",
+    "SE type"
+  ),
+  `Main Model` = c(
+    "33538",
+    "Unattached",
+    "Yes",
+    "Cluster-robust, by country-election"
+  ),
+  check.names = FALSE
+)
+
+note_text_m2_multi <- paste0(
+  "The table displays coefficients from a multinomial logit model. ",
+  "The baseline outcome category is Unattached. Standard errors are robust and clustered ",
+  "at the country-election level. Country-election fixed effects are included ",
+  "but not displayed. * p < 0.05, ** p < 0.01, *** p < 0.001."
+)
+
+options(modelsummary_factory_latex = "kableExtra")
+options(modelsummary_format_numeric_latex = "plain")
+
+modelsummary(
+  list("Main Model" = m2_multi),
+  vcov = list(vcov_clustered),
+  coef_omit = "study_id|close_nom",   
+  add_rows = extra_stats_m2_multi,
+  stars = c("*" = 0.05, "**" = 0.01, "***" = 0.001),
+  gof_map = list(
+    list("raw" = "logLik", "clean" = "Log-Likelihood", "fmt" = 2),
+    list("raw" = "AIC", "clean" = "AIC", "fmt" = 2)
+  ),
+  title = "Multinomial Logit Robustness: Party Closeness",
+  output = "latex",
+  booktabs = TRUE,
+  escape = TRUE
+) |>
+  kableExtra::footnote(
+    general = note_text_m2_multi,
+    general_title = "Note: ",
+    threeparttable = TRUE,
+    footnote_as_chunk = TRUE
+  )
+
+# PART 3: Simulation for FD
+
+set.seed(2026)
+n_sims <- 1000
+
+# STEP 1: Wide data and within shifts
+df_sim <- df_clean |>
+  group_by(study_id) |>
+  mutate(
+    country_mean_pop = mean(pop_att, na.rm = TRUE),
+    pop_resid        = pop_att - country_mean_pop,
+    p10_c = quantile(pop_resid, 0.10, na.rm = TRUE),
+    p25_c = quantile(pop_resid, 0.25, na.rm = TRUE),
+    p75_c = quantile(pop_resid, 0.75, na.rm = TRUE),
+    p90_c = quantile(pop_resid, 0.90, na.rm = TRUE)
+  ) |>
+  ungroup()
+
+# STEP 2: Draw coefficients from clustered sampling distribution
+theta_hat_multi <- coef(m2_multi)
+theta_hat_multi <- theta_hat_multi[colnames(vcov_clustered)]
+
+sim_draws_multi <- mvrnorm(
+  n = n_sims,
+  mu = theta_hat_multi,
+  Sigma = vcov_clustered
+)
+
+# STEP 3: Construct baseline and the scenarios
+X_base_multi <- model.matrix(
+  ~ pop_att + unemployed + education + urban + income +
+    union_member + age_sc + female + lr_extreme +
+    nationalism + immig_att + pol_interest + relig_attend +
+    factor(study_id),
+  data = df_sim
+)
+
+pop_col <- which(colnames(X_base_multi) == "pop_att")
+
+X_low_80_multi   <- X_base_multi
+X_high_80_multi  <- X_base_multi
+X_low_iqr_multi  <- X_base_multi
+X_high_iqr_multi <- X_base_multi
+
+X_low_80_multi[, pop_col]   <- df_sim$country_mean_pop + df_sim$p10_c
+X_high_80_multi[, pop_col]  <- df_sim$country_mean_pop + df_sim$p90_c
+
+X_low_iqr_multi[, pop_col]  <- df_sim$country_mean_pop + df_sim$p25_c
+X_high_iqr_multi[, pop_col] <- df_sim$country_mean_pop + df_sim$p75_c
+
+# STEP 4: Build coefficent indices
+outcome_levels <- levels(df_sim$close_nom)
+baseline_level <- "Unattached"
+nonbase_levels <- setdiff(outcome_levels, baseline_level)
+X_names        <- colnames(X_base_multi)
+
+idx_map <- matrix(NA_integer_, nrow = length(nonbase_levels), ncol = length(X_names),
+                  dimnames = list(nonbase_levels, X_names))
+
+theta_names <- names(theta_hat_multi)
+
+for (cat in nonbase_levels) {
+  for (x in X_names) {
+    if (x == "(Intercept)") {
+      possible_names <- c(
+        cat, paste0(cat, ":(intercept)"), paste0(cat, ":(Intercept)"),
+        paste0("(intercept):", cat), paste0("(Intercept):", cat)
+      )
+      hit <- which(theta_names %in% possible_names)
+    } else {
+      possible_names <- c(paste0(cat, ":", x), paste0(x, ":", cat))
+      hit <- which(theta_names %in% possible_names)
+    }
+
+    if (length(hit) == 1) {
+      idx_map[cat, x] <- hit
+    } else {
+      stop(sprintf("Cannot find exact match for category '%s' and variable '%s'.", cat, x))
+    }
+  }
+}
+
+# STEP 5: Multinomial Logit 
+multinom_probs <- function(eta) {
+  eta_all <- cbind("Unattached" = 0, eta)
+  eta_centered <- sweep(eta_all, MARGIN = 1, STATS = apply(eta_all, 1, max), FUN = "-")
+  exp_eta <- exp(eta_centered)
+  exp_eta / rowSums(exp_eta)
+}
+
+# STEP 6: Simulate FD
+fd_80_multi  <- matrix(NA_real_, nrow = n_sims, ncol = 4, dimnames = list(NULL, outcome_levels))
+fd_iqr_multi <- matrix(NA_real_, nrow = n_sims, ncol = 4, dimnames = list(NULL, outcome_levels))
+
+for (s in seq_len(n_sims)) {
+
+  beta_s <- matrix(sim_draws_multi[s, idx_map],
+                   nrow = length(nonbase_levels),
+                   ncol = length(X_names))
+
+  eta_low_80   <- X_low_80_multi   %*% t(beta_s)
+  eta_high_80  <- X_high_80_multi  %*% t(beta_s)
+  eta_low_iqr  <- X_low_iqr_multi  %*% t(beta_s)
+  eta_high_iqr <- X_high_iqr_multi %*% t(beta_s)
+
+  prob_low_80   <- multinom_probs(eta_low_80)
+  prob_high_80  <- multinom_probs(eta_high_80)
+  prob_low_iqr  <- multinom_probs(eta_low_iqr)
+  prob_high_iqr <- multinom_probs(eta_high_iqr)
+
+  fd_80_multi[s, ]  <- colMeans(prob_high_80)  - colMeans(prob_low_80)
+  fd_iqr_multi[s, ] <- colMeans(prob_high_iqr) - colMeans(prob_low_iqr)
+}
+
+# STEP 7: Summary and Format
+tidy_fd <- function(mat, label) {
+  data.frame(
+    Category = factor(outcome_levels, levels = rev(c("Unattached", "Not very close", "Somewhat close", "Very close"))),
+    Shift = label,
+    Estimate = colMeans(mat),
+    Conf_Low = apply(mat, 2, quantile, 0.025),
+    Conf_High = apply(mat, 2, quantile, 0.975)
+  )
+}
+
+fd_multi_results <- bind_rows(
+  tidy_fd(fd_80_multi,  "10th to 90th Percentile"),
+  tidy_fd(fd_iqr_multi, "25th to 75th Percentile")
+)
+
+# STEP 8: Plotting
+fd_multi_results <- fd_multi_results |>
+  mutate(
+    Shift = factor(Shift, levels = c("10th to 90th Percentile", "25th to 75th Percentile")),
+    y_base = as.numeric(Category),
+    y_pos = case_when(
+      Shift == "10th to 90th Percentile" ~ y_base + 0.10,
+      Shift == "25th to 75th Percentile" ~ y_base - 0.10
+    )
+  )
+
+p_multi_fd <- ggplot(fd_multi_results, aes(x = Estimate, y = y_pos, colour = Shift)) +
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey55") +
+  geom_errorbarh(aes(xmin = Conf_Low, xmax = Conf_High), height = 0, linewidth = 0.5) +
+  geom_point(size = 2.3) +
+  scale_y_continuous(
+    breaks = seq_along(levels(fd_multi_results$Category)),
+    labels = levels(fd_multi_results$Category)
+  ) +
+  scale_x_continuous(labels = scales::label_number(scale = 100, accuracy = 1)) +
+  scale_colour_manual(
+    values = c("10th to 90th Percentile" = "black", "25th to 75th Percentile" = "grey55")
+  ) +
+  labs(x = "Change in predicted probabilities (Percentage Points)", y = NULL, colour = NULL) +
+  theme_minimal(base_family = "serif") +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+
+print(p_multi_fd)
+
+ggsave("figure_multinomial_first_differences.pdf", plot = p_multi_fd, width = 8, height = 6, dpi = 300)
+```
